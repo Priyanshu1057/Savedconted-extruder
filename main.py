@@ -20,6 +20,12 @@ from helpers.utils import (
 )
 
 from helpers.forward import check_forward_permission, resolve_forward_chat_id
+from helpers.clients import ClientPool
+from helpers.clone import (
+    handle_clone_text_input,
+    has_pending_clone_input,
+    register_clone_handlers,
+)
 
 from helpers.files import (
     get_download_path,
@@ -42,7 +48,7 @@ from helpers.msg import (
 from config import PyroConf
 from logger import LOGGER
 
-# Initialize the bot client
+# Initialize the primary bot client
 bot = Client(
     "media_bot",
     api_id=PyroConf.API_ID,
@@ -54,13 +60,23 @@ bot = Client(
     sleep_threshold=30,
 )
 
-# Client for user session
+# Client for primary user session
 user = Client(
     "user_session",
     workers=100,
     session_string=PyroConf.SESSION_STRING,
     max_concurrent_transmissions=1, # ✅ SAFE DEFAULT
     sleep_threshold=30,
+)
+
+# Multi-bot & multi-userbot pool used by /clonechat
+client_pool = ClientPool(
+    primary_bot=bot,
+    primary_user=user,
+    api_id=PyroConf.API_ID,
+    api_hash=PyroConf.API_HASH,
+    extra_bot_tokens=PyroConf.EXTRA_BOT_TOKENS,
+    extra_session_strings=PyroConf.EXTRA_SESSION_STRINGS,
 )
 
 RUNNING_TASKS = set()
@@ -79,14 +95,15 @@ def track_task(coro):
 @bot.on_message(filters.command("start") & filters.private)
 async def start(_, message: Message):
     welcome_text = (
-        "👋 **Welcome to Media Downloader Bot!**\n\n"
+        "👋 **Welcome to Media Downloader & Chat Cloner Bot!**\n\n"
         "I can grab photos, videos, audio, and documents from any Telegram post,\n"
-        "and now also **download restricted stories** (photo or video).\n"
-        "Just send me a link (paste it directly or use `/dl <link>` for posts /\n"
-        "`/dls <link>` for stories).\n\n"
-        "ℹ️ Use `/help` to view all commands and examples.\n"
-        "🔒 Make sure the user client is part of the chat / follows the user.\n\n"
-        "Ready? Send me a Telegram post or story link!"
+        "download **restricted stories**, and now **clone entire channels & Forum groups**\n"
+        "(Name, Bio, DP, Topics & all files into exact topics) with `/clonechat`.\n\n"
+        "➤ Paste a post link or use `/dl <link>` / `/dls <story_link>`\n"
+        "➤ Use `/clonechat` to clone an entire channel or Forum group with topics\n"
+        "➤ Use `/help` to view all commands and examples.\n"
+        "🔒 Make sure the user client is part of the source chat.\n\n"
+        "Ready? Send a Telegram link or run `/clonechat`!"
     )
 
     markup = InlineKeyboardMarkup(
@@ -98,31 +115,29 @@ async def start(_, message: Message):
 @bot.on_message(filters.command("help") & filters.private)
 async def help_command(_, message: Message):
     help_text = (
-        "💡 **Media Downloader Bot Help**\n\n"
+        "💡 **Media Downloader & Cloner Bot Help**\n\n"
+        "➤ **Full Chat & Forum Clone (New)**\n"
+        "   – Send `/clonechat` to clone an entire channel or Forum supergroup.\n"
+        "   – Interactive flow: pick Upload Bot & Userbot → send Source Link/ID → select Forum Topics → send Target Group.\n"
+        "   – Clones **Name, Bio, DP, Forum Topics** and uploads every file to its exact topic.\n"
+        "   – Make both Bot & Userbot Admin in Target Group (`Change Group Info`, `Manage Topics`, `Post Messages`, `Delete Messages`).\n\n"
         "➤ **Download Media**\n"
         "   – Send `/dl <post_URL>` **or** just paste a Telegram post link to fetch photos, videos, audio, or documents.\n\n"
         "➤ **Batch Download**\n"
         "   – Send `/bdl start_link end_link` to grab a series of posts in one go.\n"
-        "     💡 Example: `/bdl https://t.me/mychannel/100 https://t.me/mychannel/120`\n"
-        "**It will download all posts from ID 100 to 120.**\n\n"
+        "     💡 Example: `/bdl https://t.me/mychannel/100 https://t.me/mychannel/120`\n\n"
         "➤ **Download Story**\n"
-        "   – Send `/dls <story_URL>` **or** just paste a Telegram story link to fetch a restricted story (photo or video).\n"
+        "   – Send `/dls <story_URL>` **or** just paste a Telegram story link to fetch a restricted story.\n"
         "     💡 Example: `/dls https://t.me/username/s/12`\n\n"
         "➤ **Batch Story Download**\n"
-        "   – Send `/bdls start_link end_link` to grab a range of stories from the same user/channel.\n"
-        "     💡 Example: `/bdls https://t.me/username/s/10 https://t.me/username/s/25`\n\n"
-        "➤ **Requirements**\n"
-        "   – Make sure the user client is part of the chat (or follows the user for stories).\n\n"
-        "➤ **If the bot hangs**\n"
-        "   – Send `/killall` to cancel any pending downloads.\n\n"
-        "➤ **Logs**\n"
-        "   – Send `/logs` to download the bot’s logs file.\n\n"
-        "➤ **Cleanup**\n"
-        "   – Send `/cleanup` to remove temporary downloaded files from disk.\n\n"
-        "➤ **Stats**\n"
-        "   – Send `/stats` to view current status"
+        "   – Send `/bdls start_link end_link` to grab a range of stories.\n\n"
+        "➤ **Controls & Maintenance**\n"
+        "   – `/killall` — Cancel any running downloads or `/clonechat` jobs.\n"
+        "   – `/logs` — Download the bot’s logs file.\n"
+        "   – `/cleanup` — Remove temporary downloaded files from disk.\n"
+        "   – `/stats` — View current server & bot status."
     )
-    
+
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Update Channel", url="https://t.me/itsSmartDev")]]
     )
@@ -680,14 +695,32 @@ async def download_range(bot: Client, message: Message):
     )
 
 
-@bot.on_message(filters.private & ~filters.command(["start", "help", "dl", "bdl", "dls", "bdls", "stats", "logs", "killall", "cleanup"]))
+# Register /clonechat command & interactive inline callbacks
+register_clone_handlers(bot, client_pool, track_task, lambda: download_semaphore)
+
+
+@bot.on_message(
+    filters.private
+    & ~filters.command([
+        "start", "help", "dl", "bdl", "dls", "bdls",
+        "clonechat", "stats", "logs", "killall", "cleanup",
+    ])
+)
 async def handle_any_message(bot: Client, message: Message):
-    if message.text and not message.text.startswith("/"):
-        text = message.text.strip()
-        if is_story_link(text):
-            await track_task(handle_story_download(bot, message, text))
-        else:
-            await track_task(handle_download(bot, message, text))
+    if not message.text or message.text.startswith("/"):
+        return
+
+    user_id = message.from_user.id if message.from_user else 0
+    if has_pending_clone_input(user_id):
+        handled = await handle_clone_text_input(bot, message, client_pool)
+        if handled:
+            return
+
+    text = message.text.strip()
+    if is_story_link(text):
+        await track_task(handle_story_download(bot, message, text))
+    else:
+        await track_task(handle_download(bot, message, text))
 
 
 @bot.on_message(filters.command("stats") & filters.private)
@@ -704,9 +737,11 @@ async def stats(_, message: Message):
     disk = psutil.disk_usage("/").percent
     process = psutil.Process(os.getpid())
 
-    stats = (
+    stats_text = (
         "**≧◉◡◉≦ Bot is Up and Running successfully.**\n\n"
         f"**➜ Bot Uptime:** `{currentTime}`\n"
+        f"**➜ Upload Bots:** `{len(client_pool.upload_bots) or 1}` | "
+        f"**➜ Userbots:** `{len(client_pool.userbots) or 1}`\n"
         f"**➜ Total Disk Space:** `{total}`\n"
         f"**➜ Used:** `{used}`\n"
         f"**➜ Free:** `{free}`\n"
@@ -717,7 +752,7 @@ async def stats(_, message: Message):
         f"**➜ RAM:** `{memory}%` | "
         f"**➜ DISK:** `{disk}%`"
     )
-    await message.reply(stats)
+    await message.reply(stats_text)
 
 
 @bot.on_message(filters.command("logs") & filters.private)
@@ -746,10 +781,18 @@ async def initialize():
         forward_chat_id = await resolve_forward_chat_id(PyroConf.FORWARD_CHAT_ID)
         LOGGER(__name__).info(f"Auto-forward enabled. Target chat: {forward_chat_id}")
 
+    await client_pool.start_extra_clients()
+
+
+async def shutdown_extra():
+    await client_pool.stop_extra_clients()
+
+
 if __name__ == "__main__":
+    loop = asyncio.get_event_loop()
     try:
         LOGGER(__name__).info("Bot Started!")
-        asyncio.get_event_loop().run_until_complete(initialize())
+        loop.run_until_complete(initialize())
         user.start()
         bot.run()
     except KeyboardInterrupt:
@@ -757,4 +800,8 @@ if __name__ == "__main__":
     except Exception as err:
         LOGGER(__name__).error(err)
     finally:
+        try:
+            loop.run_until_complete(shutdown_extra())
+        except Exception:
+            pass
         LOGGER(__name__).info("Bot Stopped")

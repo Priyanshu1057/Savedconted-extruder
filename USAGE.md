@@ -1,180 +1,52 @@
-# RestrictedContentDL — How to Run
-
-This guide covers setup, daily use, and safe shutdown/cleanup.
+# SavedContent Extruder — Deployment & `/clonechat` Usage Guide
 
 ---
 
-## 1) Prerequisites
+## 1) First-time Setup
 
-- Docker Desktop (or Docker Engine + Compose plugin)
-- A Telegram **bot token**
-- A Telegram **API ID** and **API HASH**
-- A **SESSION_STRING** for your user account
+1. Extract the deploy ZIP and open `config.env`.
+2. Fill in `API_ID`, `API_HASH`, `BOT_TOKEN`, and `SESSION_STRING`.
+3. *(Optional)* Add `EXTRA_BOT_TOKENS` or `EXTRA_SESSION_STRINGS` (comma-separated) if you want multiple upload bots or reader accounts selectable in `/clonechat`.
+4. Start the container:
 
----
-
-## 2) First‑time setup
-
-1) **Clone the repo**
-```
-git clone https://github.com/bisnuray/RestrictedContentDL
-cd RestrictedContentDL
-```
-
-
-### 2.2 Create or edit `config.env`
-
-Open `config.env` and replace the placeholders:
-
-- `API_ID`
-- `API_HASH`
-- `BOT_TOKEN`
-- `SESSION_STRING`
-
-Recommended safe defaults to avoid FloodWait:
-
-```env
-MAX_CONCURRENT_DOWNLOADS=1
-BATCH_SIZE=1
-FLOOD_WAIT_DELAY=10
-````
-
-Optional auto-forward setting:
-
-```env
-FORWARD_CHAT_ID=
-```
-
-To enable auto-forwarding, set `FORWARD_CHAT_ID` to a target channel/group chat ID or username.
-
-Example:
-
-```env
-FORWARD_CHAT_ID=-1001234567890
-```
-
-Leave it empty to disable auto-forwarding.
-
-### 2.3 Auto-forward requirements
-
-If you enable `FORWARD_CHAT_ID`:
-
-* The bot must be added to that target channel/group
-* The bot must have permission to send messages/media there
-* If the target chat is invalid or the bot has no permission, the bot will warn you and still send the downloaded content to your private chat normally
-
-### 3) Start the bot
-
-### Foreground (see logs in terminal)
-```
-docker compose up --build --remove-orphans
-```
-
-### Background (recommended)
-```
+```sh
 docker compose up -d --build --remove-orphans
-```
-
-View logs:
-```
 docker compose logs -f
 ```
 
 ---
 
-## 4) Use the bot (Telegram chat)
+## 2) Using `/clonechat` (Step-by-Step)
 
-**Single post:**
-```
-/dl https://t.me/c/123456789/10
-```
+### Step 1: Target Group Admin Setup
+In your target Telegram Group / Forum (enable Topics in Group Settings if cloning a Forum), add **both your Upload Bot and Userbot** as Administrators and enable:
+- **Change Group Info**
+- **Manage Topics**
+- **Post Messages**
+- **Delete Messages**
 
-**Batch range:**
-```
-/bdl https://t.me/c/123456789/3 https://t.me/c/123456789/2598
-```
+### Step 2: Select Upload Bot & Userbot Account
+Send `/clonechat` in private chat with your bot:
+1. Tap your Upload Bot (e.g., `@MyUploadBot`).
+2. Tap your Userbot Account (e.g., `Account 1 (+91••••42)`).
 
-**Single story:**
-```
-/dls https://t.me/username/s/12
-```
+### Step 3: Paste Source Link & Pick Topics
+1. Send the source chat `@username`, `-100...` ID, or `t.me` link (including private `https://t.me/c/...` links).
+2. If the source is a Forum, tap specific topics (marked `[OK]`) or tap **Select All**, then tap **Done ->**.
 
-**Batch story range:**
-```
-/bdls https://t.me/username/s/10 https://t.me/username/s/25
-```
-
-> 📌 Stories are only visible for 24 hours unless pinned. The user session
-> must be able to view the story (follow the user / be in the channel).
-
-**Stop current work:**
-```
-/killall
-```
-
-**Clean leftover temp files:**
-```
-/cleanup
-```
-
-**Stats / Logs:**
-```
-/stats
-/logs
-```
+### Step 4: Send Target Group & Clone
+1. Send your Target Group link/ID (or tap **Use Configured Chat** if `FORWARD_CHAT_ID` is set).
+2. Review the verified permissions summary and tap **Start Clone ->**.
+3. Watch live progress (`Meta + Topics + Files`) until **Batch Completed!** appears.
 
 ---
 
-## 5) Stop the bot
+## 3) Other Commands
 
-```
-docker compose down
-```
-
----
-
-## 6) Update the code
-
-```
-git pull
-docker compose up -d --build --remove-orphans
-```
-
----
-
-## 7) Troubleshooting
-
-### FloodWait / rate limits
-Telegram will ask you to wait (e.g., “wait 2500 seconds”).
-
-**What to do:**
-- Stop the bot: `docker compose down`
-- Wait out the cooldown
-- Restart
-
-**Prevent it:**
-- Keep `MAX_CONCURRENT_DOWNLOADS=1`
-- Keep `BATCH_SIZE=1`
-- Keep `FLOOD_WAIT_DELAY=10`
-- Run smaller ranges (e.g., 1–300, then 301–600)
-
----
-
-## 8) Where files are stored
-
-- Downloads are created **inside the container** at `downloads/`.
-- Because the repo is mounted, these files appear on your laptop under:
-  ```
-  RestrictedContentDL/downloads/
-  ```
-- They are **usually deleted automatically** after upload.
-- If leftovers remain, run `/cleanup`.
-
----
-
-## 9) Quick restart checklist
-
-1) `docker compose down`
-2) `docker compose up -d --build --remove-orphans`
-3) `docker compose logs -f`
-
+- `/dl https://t.me/c/123456789/10` — Single post
+- `/bdl https://t.me/c/123456789/3 https://t.me/c/123456789/250` — Batch range
+- `/dls https://t.me/username/s/12` — Single story
+- `/bdls https://t.me/username/s/10 https://t.me/username/s/25` — Batch stories
+- `/killall` — Cancel active clone/download tasks
+- `/cleanup` — Clean temp files
+- `/stats` / `/logs` — Diagnostics

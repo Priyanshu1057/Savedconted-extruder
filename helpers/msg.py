@@ -2,12 +2,28 @@
 # Channel: https://t.me/itsSmartDev
 
 import re
+from typing import Union
 
 from pyrogram.utils import get_channel_id
 
 
 STORY_LINK_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog)/)([\w]+)/s/(\d+)/?$",
+    re.IGNORECASE,
+)
+
+PRIVATE_CHAT_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog))/c/(\d+)(?:/\d+)*/?$",
+    re.IGNORECASE,
+)
+
+INVITE_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog))/(?:\+|joinchat/)[\w-]+/?$",
+    re.IGNORECASE,
+)
+
+PUBLIC_CHAT_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog))/([A-Za-z][A-Za-z0-9_]{3,31})(?:/\d+)*/?$",
     re.IGNORECASE,
 )
 
@@ -20,7 +36,53 @@ def is_story_link(link: str) -> bool:
 
 def get_raw_text(text, entities):
     return (text or ""), (entities or [])
-    
+
+
+def parse_chat_reference(raw: str) -> Union[int, str]:
+    """Parse @username, -100id, t.me/c/<id>/..., t.me/<username>/..., or invite links."""
+    if not raw or not raw.strip():
+        raise ValueError("Please send a valid @username, -100 chat ID, or t.me link.")
+
+    cleaned = raw.strip().split("?", 1)[0].strip()
+
+    # Numeric chat ID (e.g., -10019847261 or 19847261)
+    if cleaned.lstrip("-").isdigit():
+        return int(cleaned)
+
+    # @username
+    if cleaned.startswith("@"):
+        username = cleaned[1:].strip()
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]{3,31}$", username):
+            raise ValueError(f"Invalid Telegram username: {cleaned}")
+        return username
+
+    # Invite link (https://t.me/+... or https://t.me/joinchat/...)
+    if INVITE_LINK_RE.match(cleaned):
+        if not cleaned.startswith("http"):
+            return f"https://{cleaned}"
+        return cleaned
+
+    # Private supergroup / channel / forum link (https://t.me/c/19847261/1)
+    priv_match = PRIVATE_CHAT_LINK_RE.match(cleaned)
+    if priv_match:
+        return get_channel_id(int(priv_match.group(1)))
+
+    # Public channel / group link (https://t.me/mychannel or https://t.me/mychannel/12)
+    pub_match = PUBLIC_CHAT_LINK_RE.match(cleaned)
+    if pub_match:
+        username = pub_match.group(1)
+        if username.lower() in ("c", "s", "m", "addstickers", "addemoji", "joinchat"):
+            raise ValueError(f"Unsupported Telegram link format: {cleaned}")
+        return username
+
+    # Bare username without @
+    if re.match(r"^[A-Za-z][A-Za-z0-9_]{3,31}$", cleaned):
+        return cleaned
+
+    raise ValueError(
+        "Unrecognized chat reference. Send @username, -100id, or a t.me link."
+    )
+
 
 def getStoryChatMsgID(link: str):
     if not link:
@@ -45,7 +107,7 @@ def getStoryChatMsgID(link: str):
 def getChatMsgID(link: str):
     linkps = link.split("/")
     chat_id, message_thread_id, message_id = None, None, None
-    
+
     try:
         if len(linkps) == 7 and linkps[3] == "c":
             chat_id = get_channel_id(int(linkps[4]))
@@ -75,7 +137,7 @@ def getChatMsgID(link: str):
 
 def get_file_name(message_id: int, chat_message) -> str:
     if chat_message.document:
-        return chat_message.document.file_name
+        return chat_message.document.file_name or f"{message_id}"
     elif chat_message.video:
         return chat_message.video.file_name or f"{message_id}.mp4"
     elif chat_message.audio:

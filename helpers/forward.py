@@ -1,8 +1,11 @@
 # Copyright (C) @TheSmartBisnu
 # Channel: https://t.me/itsSmartDev
 
-from logger import LOGGER
+from dataclasses import dataclass
+from typing import Optional
+
 from pyrogram import Client
+from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import (
     ChatAdminRequired,
     ChatWriteForbidden,
@@ -11,6 +14,22 @@ from pyrogram.errors import (
     ChannelPrivate,
     ChatForbidden,
 )
+
+
+@dataclass
+class TargetPermissionReport:
+    ok: bool
+    chat_id: int
+    chat_title: str
+    is_forum: bool
+    can_change_info: bool
+    can_manage_topics: bool
+    can_post_messages: bool
+    can_delete_messages: bool
+    userbot_is_admin: bool
+    missing_required: list[str]
+    warnings: list[str]
+    error: Optional[str] = None
 
 
 async def resolve_forward_chat_id(raw: str):
@@ -36,8 +55,6 @@ async def check_forward_permission(bot: Client, chat_id) -> tuple[bool, str]:
     except Exception as e:
         return False, f"Could not check bot permissions in forward chat: {e}"
 
-    from pyrogram.enums import ChatMemberStatus, ChatType
-
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
         status = member.status
         if status in (ChatMemberStatus.BANNED, ChatMemberStatus.LEFT):
@@ -52,3 +69,135 @@ async def check_forward_permission(bot: Client, chat_id) -> tuple[bool, str]:
                     return False, "Bot is restricted from sending media in the configured forward chat."
 
     return True, ""
+
+
+def _extract_privileges(member, chat_type) -> tuple[bool, bool, bool, bool, bool]:
+    """Return (is_admin, change_info, manage_topics, post_messages, delete_messages)."""
+    status = getattr(member, "status", None)
+    if status == ChatMemberStatus.OWNER:
+        return True, True, True, True, True
+
+    if status == ChatMemberStatus.ADMINISTRATOR:
+        priv = getattr(member, "privileges", None)
+        can_change_info = bool(getattr(priv, "can_change_info", False))
+        can_manage_topics = bool(getattr(priv, "can_manage_topics", False))
+        can_delete = bool(getattr(priv, "can_delete_messages", False))
+        if chat_type == ChatType.CHANNEL:
+            can_post = bool(getattr(priv, "can_post_messages", False))
+        else:
+            # In groups/supergroups/forums, admins can always post unless explicitly restricted
+            can_post = True
+        return True, can_change_info, can_manage_topics, can_post, can_delete
+
+    # Regular member in a group may still post, but cannot manage info/topics
+    can_post = False
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and status == ChatMemberStatus.MEMBER:
+        can_post = True
+    return False, False, False, can_post, False
+
+
+async def check_clone_target_permissions(
+    upload_bot: Client,
+    user_client: Optional[Client],
+    target_ref,
+    require_topics: bool = False,
+) -> TargetPermissionReport:
+    """Verify target group/forum permissions for Upload Bot & Userbot."""
+    try:
+        chat = await upload_bot.get_chat(target_ref)
+    except (PeerIdInvalid, ChannelPrivate, ChatForbidden, ValueError) as e:
+        return TargetPermissionReport(
+            ok=False,
+            chat_id=0,
+            chat_title="",
+            is_forum=False,
+            can_change_info=False,
+            can_manage_topics=False,
+            can_post_messages=False,
+            can_delete_messages=False,
+            userbot_is_admin=False,
+            missing_required=["Add Upload Bot as Admin in target chat"],
+            warnings=[],
+            error=f"Upload bot cannot access target chat: {e}",
+        )
+    except Exception as e:
+        return TargetPermissionReport(
+            ok=False,
+            chat_id=0,
+            chat_title="",
+            is_forum=False,
+            can_change_info=False,
+            can_manage_topics=False,
+            can_post_messages=False,
+            can_delete_messages=False,
+            userbot_is_admin=False,
+            missing_required=[],
+            warnings=[],
+            error=f"Failed to resolve target chat: {e}",
+        )
+
+    is_forum = bool(getattr(chat, "is_forum", False))
+    chat_title = getattr(chat, "title", None) or str(chat.id)
+
+    try:
+        bot_member = await upload_bot.get_chat_member(chat.id, "me")
+    except Exception as e:
+        return TargetPermissionReport(
+            ok=False,
+            chat_id=chat.id,
+            chat_title=chat_title,
+            is_forum=is_forum,
+            can_change_info=False,
+            can_manage_topics=False,
+            can_post_messages=False,
+            can_delete_messages=False,
+            userbot_is_admin=False,
+            missing_required=["Add Upload Bot as Administrator"],
+            warnings=[],
+            error=f"Upload bot is not a member of target chat: {e}",
+        )
+
+    bot_admin, b_info, b_topics, b_post, b_del = _extract_privileges(bot_member, chat.type)
+
+    u_admin = u_info = u_topics = u_del = False
+    if user_client is not None:
+        try:
+            u_member = await user_client.get_chat_member(chat.id, "me")
+            u_admin, u_info, u_topics, _, u_del = _extract_privileges(u_member, chat.type)
+        except Exception:
+            u_admin = False
+
+    can_change_info = b_info or u_info
+    can_manage_topics = b_topics or u_topics
+    can_post_messages = b_post
+    can_delete_messages = b_del or u_del
+
+    missing_required: list[str] = []
+    warnings: list[str] = []
+
+    if not can_post_messages:
+        missing_required.append("Post Messages (Upload Bot)")
+    if require_topics and not is_forum:
+        warnings.append("Target group does not have Topics (Forum mode) enabled; files will be uploaded into the main chat.")
+    elif require_topics and not can_manage_topics:
+        missing_required.append("Manage Topics")
+    if not can_change_info:
+        warnings.append("Change Group Info permission is OFF — Name, Bio & DP cloning will be skipped.")
+    if not can_delete_messages:
+        warnings.append("Delete Messages permission is OFF — Telegram service messages will not be auto-cleaned.")
+    if not bot_admin:
+        warnings.append("Upload Bot is not an Administrator in the target chat.")
+
+    return TargetPermissionReport(
+        ok=len(missing_required) == 0,
+        chat_id=chat.id,
+        chat_title=chat_title,
+        is_forum=is_forum,
+        can_change_info=can_change_info,
+        can_manage_topics=can_manage_topics,
+        can_post_messages=can_post_messages,
+        can_delete_messages=can_delete_messages,
+        userbot_is_admin=u_admin,
+        missing_required=missing_required,
+        warnings=warnings,
+    )
