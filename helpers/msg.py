@@ -6,6 +6,18 @@ from typing import Union
 
 from pyrogram.utils import get_channel_id
 
+try:
+    from pyrogram.types import LinkPreviewOptions as _LinkPreviewOptions
+except ImportError:
+    _LinkPreviewOptions = None
+
+
+def link_preview_kwargs(disabled: bool = True) -> dict:
+    """Return Kurigram (LinkPreviewOptions) or legacy Pyrogram (disable_web_page_preview) kwargs."""
+    if _LinkPreviewOptions is not None:
+        return {"link_preview_options": _LinkPreviewOptions(is_disabled=disabled)}
+    return {"disable_web_page_preview": disabled}
+
 
 STORY_LINK_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog)/)([\w]+)/s/(\d+)/?$",

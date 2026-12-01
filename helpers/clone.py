@@ -15,6 +15,7 @@ from time import time
 from typing import Callable, Optional
 
 from pyrogram import Client, filters, raw
+from pyrogram.enums import ChatType
 from pyrogram.errors import BadRequest, ChatNotModified, FloodWait, MessageNotModified
 from pyrogram.types import (
     CallbackQuery,
@@ -27,6 +28,11 @@ from pyrogram.types import (
     Message,
 )
 
+try:
+    from pyrogram.types import PollOption as _PollOption
+except ImportError:
+    _PollOption = None
+
 from config import PyroConf
 from helpers.clients import ClientPool
 from helpers.files import (
@@ -35,7 +41,12 @@ from helpers.files import (
     get_readable_time,
 )
 from helpers.forward import TargetPermissionReport, check_clone_target_permissions
-from helpers.msg import get_file_name, get_raw_text, parse_chat_reference
+from helpers.msg import (
+    get_file_name,
+    get_raw_text,
+    link_preview_kwargs,
+    parse_chat_reference,
+)
 from helpers.utils import get_media_info, get_video_thumbnail
 from logger import LOGGER
 
@@ -310,7 +321,10 @@ def _build_user_picker_markup(pool: ClientPool, selected_idx: Optional[int]) -> 
 
 async def _safe_edit(message: Message, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
     try:
-        await message.edit_text(text, reply_markup=reply_markup, disable_web_page_preview=True)
+        try:
+            await message.edit_text(text, reply_markup=reply_markup, **link_preview_kwargs(True))
+        except TypeError:
+            await message.edit_text(text, reply_markup=reply_markup)
     except MessageNotModified:
         pass
     except FloodWait as e:
@@ -325,83 +339,96 @@ async def _fetch_forum_topics(client: Client, chat_id: int) -> list[TopicInfo]:
     """Fetch all forum topics using Kurigram high-level API with raw MTProto fallback."""
     topics: dict[int, TopicInfo] = {}
 
-    # 1. Try raw MTProto channels.GetForumTopics (works across Kurigram & Pyrogram forks)
-    try:
-        peer = await client.resolve_peer(chat_id)
-        offset_date = 0
-        offset_id = 0
-        offset_topic = 0
-
-        for _ in range(50):  # up to 5,000 topics safety cap
-            try:
-                res = await client.invoke(
-                    raw.functions.channels.GetForumTopics(
-                        channel=peer,
-                        offset_date=offset_date,
-                        offset_id=offset_id,
-                        offset_topic=offset_topic,
-                        limit=100,
-                    )
-                )
-            except FloodWait as e:
-                wait_s = int(getattr(e, "value", 0) or 0)
-                await asyncio.sleep(wait_s + 1)
-                continue
-
-            raw_topics = getattr(res, "topics", None) or []
-            if not raw_topics:
-                break
-
-            messages_by_id = {
-                getattr(m, "id", 0): m for m in (getattr(res, "messages", None) or [])
-            }
-
-            added = 0
-            last_topic = None
-            for rt in raw_topics:
-                tid = getattr(rt, "id", None)
-                title = getattr(rt, "title", None)
-                if tid is None or title is None:
-                    continue
-                if tid not in topics:
-                    added += 1
-                topics[tid] = TopicInfo(
-                    topic_id=tid,
-                    title=title,
-                    icon_color=getattr(rt, "icon_color", None),
-                    icon_emoji_id=getattr(rt, "icon_emoji_id", None),
-                    is_closed=bool(getattr(rt, "closed", False)),
-                    is_general=(tid == 1),
-                )
-                last_topic = rt
-
-            if len(raw_topics) < 100 or added == 0 or last_topic is None:
-                break
-
-            offset_topic = getattr(last_topic, "id", 0)
-            offset_id = getattr(last_topic, "top_message", 0)
-            top_msg = messages_by_id.get(offset_id)
-            offset_date = getattr(top_msg, "date", 0) if top_msg else 0
-    except Exception as e:
-        LOGGER(__name__).warning(f"Raw GetForumTopics fallback triggered: {e}")
-
-    # 2. Fallback to high-level client.get_forum_topics if available and raw returned empty
-    if not topics and hasattr(client, "get_forum_topics"):
+    # 1. Try Kurigram/Pyrogram high-level client.get_forum_topics first
+    if hasattr(client, "get_forum_topics"):
         try:
             async for ft in client.get_forum_topics(chat_id):
-                tid = getattr(ft, "id", None)
-                title = getattr(ft, "title", None) or f"Topic {tid}"
-                if tid is not None:
-                    topics[tid] = TopicInfo(
-                        topic_id=tid,
-                        title=title,
+                tid = getattr(ft, "id", None) or getattr(ft, "message_thread_id", None)
+                title = (
+                    getattr(ft, "title", None)
+                    or getattr(ft, "name", None)
+                    or (f"Topic {tid}" if tid is not None else None)
+                )
+                if tid is not None and title is not None:
+                    topics[int(tid)] = TopicInfo(
+                        topic_id=int(tid),
+                        title=str(title),
                         icon_color=getattr(ft, "icon_color", None),
-                        icon_emoji_id=getattr(ft, "icon_custom_emoji_id", None),
+                        icon_emoji_id=(
+                            getattr(ft, "icon_custom_emoji_id", None)
+                            or getattr(ft, "icon_emoji_id", None)
+                        ),
                         is_closed=bool(getattr(ft, "is_closed", False)),
-                        is_general=(tid == 1),
+                        is_general=(int(tid) == 1),
                     )
         except Exception as e:
-            LOGGER(__name__).error(f"High-level get_forum_topics failed: {e}")
+            LOGGER(__name__).warning(f"High-level get_forum_topics fallback triggered: {e}")
+
+    # 2. Fallback to raw MTProto GetForumTopics (messages.* in Kurigram 2.2+, channels.* in older layers)
+    if not topics:
+        msg_fn = getattr(getattr(raw.functions, "messages", None), "GetForumTopics", None)
+        ch_fn = getattr(getattr(raw.functions, "channels", None), "GetForumTopics", None)
+        raw_fn = msg_fn or ch_fn
+        peer_arg = "peer" if msg_fn is not None else "channel"
+
+        if raw_fn is not None:
+            try:
+                peer = await client.resolve_peer(chat_id)
+                offset_date = 0
+                offset_id = 0
+                offset_topic = 0
+
+                for _ in range(50):  # up to 5,000 topics safety cap
+                    try:
+                        req_kwargs = {
+                            peer_arg: peer,
+                            "offset_date": offset_date,
+                            "offset_id": offset_id,
+                            "offset_topic": offset_topic,
+                            "limit": 100,
+                        }
+                        res = await client.invoke(raw_fn(**req_kwargs))
+                    except FloodWait as e:
+                        wait_s = int(getattr(e, "value", 0) or 0)
+                        await asyncio.sleep(wait_s + 1)
+                        continue
+
+                    raw_topics = getattr(res, "topics", None) or []
+                    if not raw_topics:
+                        break
+
+                    messages_by_id = {
+                        getattr(m, "id", 0): m for m in (getattr(res, "messages", None) or [])
+                    }
+
+                    added = 0
+                    last_topic = None
+                    for rt in raw_topics:
+                        tid = getattr(rt, "id", None)
+                        title = getattr(rt, "title", None)
+                        if tid is None or title is None:
+                            continue
+                        if tid not in topics:
+                            added += 1
+                        topics[int(tid)] = TopicInfo(
+                            topic_id=int(tid),
+                            title=str(title),
+                            icon_color=getattr(rt, "icon_color", None),
+                            icon_emoji_id=getattr(rt, "icon_emoji_id", None),
+                            is_closed=bool(getattr(rt, "closed", False)),
+                            is_general=(int(tid) == 1),
+                        )
+                        last_topic = rt
+
+                    if len(raw_topics) < 100 or added == 0 or last_topic is None:
+                        break
+
+                    offset_topic = getattr(last_topic, "id", 0)
+                    offset_id = getattr(last_topic, "top_message", 0)
+                    top_msg = messages_by_id.get(offset_id)
+                    offset_date = getattr(top_msg, "date", 0) if top_msg else 0
+            except Exception as e:
+                LOGGER(__name__).warning(f"Raw GetForumTopics failed: {e}")
 
     # Guarantee General topic (id=1) appears first if present or implied in forum
     if 1 not in topics:
@@ -420,38 +447,48 @@ async def _create_target_topic(
     """Create a forum topic in target chat preserving title, color, and custom emoji."""
     clients = [primary_client] + ([fallback_client] if fallback_client else [])
 
+    msg_create_fn = getattr(getattr(raw.functions, "messages", None), "CreateForumTopic", None)
+    ch_create_fn = getattr(getattr(raw.functions, "channels", None), "CreateForumTopic", None)
+    raw_create_fn = msg_create_fn or ch_create_fn
+    peer_arg = "peer" if msg_create_fn is not None else "channel"
+
     for client in clients:
         for attempt in range(2):
             try:
                 if hasattr(client, "create_forum_topic"):
-                    kwargs = {"chat_id": target_chat_id, "title": topic.title}
-                    if topic.icon_color is not None:
-                        kwargs["icon_color"] = topic.icon_color
-                    if topic.icon_emoji_id is not None:
-                        kwargs["icon_emoji_id"] = str(topic.icon_emoji_id)
+                    created = None
                     try:
+                        kwargs = {"chat_id": target_chat_id, "title": topic.title}
+                        if topic.icon_color is not None:
+                            kwargs["icon_color"] = topic.icon_color
+                        if topic.icon_emoji_id is not None:
+                            kwargs["icon_emoji_id"] = str(topic.icon_emoji_id)
                         created = await client.create_forum_topic(**kwargs)
                     except TypeError:
-                        # Handle forks using icon_custom_emoji_id or minimal signature
-                        created = await client.create_forum_topic(target_chat_id, topic.title)
-                    new_id = getattr(created, "id", None) or getattr(created, "message_thread_id", None)
-                    if new_id:
-                        return int(new_id)
+                        try:
+                            # Kurigram / forks using positional (chat_id, title/name)
+                            created = await client.create_forum_topic(target_chat_id, topic.title)
+                        except TypeError:
+                            created = None
+                    if created is not None:
+                        new_id = getattr(created, "id", None) or getattr(created, "message_thread_id", None)
+                        if new_id:
+                            return int(new_id)
 
-                peer = await client.resolve_peer(target_chat_id)
-                updates = await client.invoke(
-                    raw.functions.channels.CreateForumTopic(
-                        channel=peer,
-                        title=topic.title,
-                        icon_color=topic.icon_color,
-                        icon_emoji_id=topic.icon_emoji_id,
-                        random_id=random.randint(1, 2**63 - 1),
-                    )
-                )
-                for upd in getattr(updates, "updates", []) or []:
-                    msg = getattr(upd, "message", None)
-                    if msg and getattr(msg, "id", None):
-                        return int(msg.id)
+                if raw_create_fn is not None:
+                    peer = await client.resolve_peer(target_chat_id)
+                    req_kwargs = {
+                        peer_arg: peer,
+                        "title": topic.title,
+                        "icon_color": topic.icon_color,
+                        "icon_emoji_id": topic.icon_emoji_id,
+                        "random_id": random.randint(1, 2**63 - 1),
+                    }
+                    updates = await client.invoke(raw_create_fn(**req_kwargs))
+                    for upd in getattr(updates, "updates", []) or []:
+                        msg = getattr(upd, "message", None)
+                        if msg and getattr(msg, "id", None):
+                            return int(msg.id)
             except FloodWait as e:
                 wait_s = int(getattr(e, "value", 0) or 0)
                 if wait_s > 0 and attempt == 0:
@@ -634,14 +671,29 @@ async def _clone_single_message(
         if len(options) >= 2:
             for attempt in range(2):
                 try:
-                    await upload_bot.send_poll(
-                        chat_id=target_chat_id,
-                        question=poll.question,
-                        options=options,
-                        is_anonymous=poll.is_anonymous,
-                        allows_multiple_answers=poll.allows_multiple_answers,
-                        **t_kw,
-                    )
+                    try:
+                        await upload_bot.send_poll(
+                            chat_id=target_chat_id,
+                            question=poll.question,
+                            options=options,
+                            is_anonymous=poll.is_anonymous,
+                            allows_multiple_answers=poll.allows_multiple_answers,
+                            **t_kw,
+                        )
+                    except TypeError:
+                        poll_opts = (
+                            [_PollOption(text=opt) for opt in options]
+                            if _PollOption is not None
+                            else options
+                        )
+                        await upload_bot.send_poll(
+                            chat_id=target_chat_id,
+                            question=poll.question,
+                            options=poll_opts,
+                            is_anonymous=poll.is_anonymous,
+                            allows_multiple_answers=poll.allows_multiple_answers,
+                            **t_kw,
+                        )
                     return True
                 except FloodWait as e:
                     wait_s = int(getattr(e, "value", 0) or 0)
@@ -812,13 +864,21 @@ async def _clone_single_message(
         ents = (raw_text_entities if raw_text else raw_caption_entities) or None
         for attempt in range(2):
             try:
-                await upload_bot.send_message(
-                    chat_id=target_chat_id,
-                    text=txt,
-                    entities=ents,
-                    disable_web_page_preview=False,
-                    **t_kw,
-                )
+                try:
+                    await upload_bot.send_message(
+                        chat_id=target_chat_id,
+                        text=txt,
+                        entities=ents,
+                        **link_preview_kwargs(False),
+                        **t_kw,
+                    )
+                except TypeError:
+                    await upload_bot.send_message(
+                        chat_id=target_chat_id,
+                        text=txt,
+                        entities=ents,
+                        **t_kw,
+                    )
                 return True
             except FloodWait as e:
                 wait_s = int(getattr(e, "value", 0) or 0)
@@ -1337,7 +1397,11 @@ async def handle_clone_text_input(
         session.source_chat_id = src_chat.id
         session.source_title = getattr(src_chat, "title", None) or getattr(src_chat, "first_name", None) or str(src_chat.id)
         session.source_description = getattr(src_chat, "description", None) or ""
-        session.source_is_forum = bool(getattr(src_chat, "is_forum", False))
+        forum_type = getattr(ChatType, "FORUM", None)
+        session.source_is_forum = bool(
+            getattr(src_chat, "is_forum", False)
+            or (forum_type is not None and getattr(src_chat, "type", None) == forum_type)
+        )
         photo = getattr(src_chat, "photo", None)
         session.source_has_photo = bool(photo and getattr(photo, "big_file_id", None))
         session.source_photo_file_id = getattr(photo, "big_file_id", None) if photo else None

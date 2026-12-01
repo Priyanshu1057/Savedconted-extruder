@@ -19,7 +19,11 @@ def _install_pyrogram_stubs():
     pyrogram.raw = SimpleNamespace(
         functions=SimpleNamespace(
             channels=SimpleNamespace(GetForumTopics=object, CreateForumTopic=object),
-            messages=SimpleNamespace(GetReplies=object),
+            messages=SimpleNamespace(
+                GetReplies=object,
+                GetForumTopics=object,
+                CreateForumTopic=object,
+            ),
         )
     )
 
@@ -40,6 +44,7 @@ def _install_pyrogram_stubs():
         GROUP="group",
         SUPERGROUP="supergroup",
         CHANNEL="channel",
+        FORUM="forum",
     )
 
     pyrogram_errors = types.ModuleType("pyrogram.errors")
@@ -70,6 +75,12 @@ def _install_pyrogram_stubs():
         "Voice",
     ):
         setattr(pyrogram_types, cls_name, type(cls_name, (), {}))
+
+    class _StubLinkPreviewOptions:
+        def __init__(self, is_disabled=False):
+            self.is_disabled = is_disabled
+
+    pyrogram_types.LinkPreviewOptions = _StubLinkPreviewOptions
 
     pyrogram_parser = types.ModuleType("pyrogram.parser")
     pyrogram_parser.Parser = object
@@ -114,7 +125,8 @@ from helpers.clone import (
     format_completion_summary,
     is_service_or_empty_message,
 )
-from helpers.msg import parse_chat_reference
+import helpers.msg as msg_helper
+from helpers.msg import link_preview_kwargs, parse_chat_reference
 
 
 class CloneHelperTests(unittest.TestCase):
@@ -188,6 +200,25 @@ class CloneHelperTests(unittest.TestCase):
         )
         self.assertIn("Batch Completed!", summary)
         self.assertIn("Every file uploaded to exact topic!", summary)
+
+    def test_link_preview_kwargs_kurigram_and_legacy(self):
+        # Kurigram 2.2+ mode (LinkPreviewOptions present)
+        kw = link_preview_kwargs(True)
+        self.assertIn("link_preview_options", kw)
+        self.assertNotIn("disable_web_page_preview", kw)
+        self.assertTrue(kw["link_preview_options"].is_disabled)
+
+        kw_enabled = link_preview_kwargs(False)
+        self.assertFalse(kw_enabled["link_preview_options"].is_disabled)
+
+        # Legacy Pyrogram mode (LinkPreviewOptions absent)
+        orig = msg_helper._LinkPreviewOptions
+        try:
+            msg_helper._LinkPreviewOptions = None
+            legacy = link_preview_kwargs(True)
+            self.assertEqual(legacy, {"disable_web_page_preview": True})
+        finally:
+            msg_helper._LinkPreviewOptions = orig
 
 
 if __name__ == "__main__":

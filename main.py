@@ -42,7 +42,8 @@ from helpers.msg import (
     is_story_link,
     get_file_name,
     get_story_file_name,
-    get_raw_text
+    get_raw_text,
+    link_preview_kwargs,
 )
 
 from config import PyroConf
@@ -109,7 +110,7 @@ async def start(_, message: Message):
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Update Channel", url="https://t.me/itsSmartDev")]]
     )
-    await message.reply(welcome_text, reply_markup=markup, disable_web_page_preview=True)
+    await message.reply(welcome_text, reply_markup=markup, **link_preview_kwargs(True))
 
 
 @bot.on_message(filters.command("help") & filters.private)
@@ -141,7 +142,7 @@ async def help_command(_, message: Message):
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Update Channel", url="https://t.me/itsSmartDev")]]
     )
-    await message.reply(help_text, reply_markup=markup, disable_web_page_preview=True)
+    await message.reply(help_text, reply_markup=markup, **link_preview_kwargs(True))
 
 
 @bot.on_message(filters.command("cleanup") & filters.private)

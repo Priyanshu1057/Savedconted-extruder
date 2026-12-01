@@ -55,7 +55,11 @@ async def check_forward_permission(bot: Client, chat_id) -> tuple[bool, str]:
     except Exception as e:
         return False, f"Could not check bot permissions in forward chat: {e}"
 
-    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL):
+    forum_type = getattr(ChatType, "FORUM", None)
+    group_or_channel_types = tuple(
+        t for t in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL, forum_type) if t is not None
+    )
+    if chat.type in group_or_channel_types:
         status = member.status
         if status in (ChatMemberStatus.BANNED, ChatMemberStatus.LEFT):
             return False, "Bot is banned or not present in the configured forward chat."
@@ -90,8 +94,10 @@ def _extract_privileges(member, chat_type) -> tuple[bool, bool, bool, bool, bool
         return True, can_change_info, can_manage_topics, can_post, can_delete
 
     # Regular member in a group may still post, but cannot manage info/topics
+    forum_type = getattr(ChatType, "FORUM", None)
+    group_types = tuple(t for t in (ChatType.GROUP, ChatType.SUPERGROUP, forum_type) if t is not None)
     can_post = False
-    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and status == ChatMemberStatus.MEMBER:
+    if chat_type in group_types and status == ChatMemberStatus.MEMBER:
         can_post = True
     return False, False, False, can_post, False
 
@@ -136,7 +142,11 @@ async def check_clone_target_permissions(
             error=f"Failed to resolve target chat: {e}",
         )
 
-    is_forum = bool(getattr(chat, "is_forum", False))
+    forum_type = getattr(ChatType, "FORUM", None)
+    is_forum = bool(
+        getattr(chat, "is_forum", False)
+        or (forum_type is not None and getattr(chat, "type", None) == forum_type)
+    )
     chat_title = getattr(chat, "title", None) or str(chat.id)
 
     try:
