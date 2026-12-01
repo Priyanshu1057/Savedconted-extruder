@@ -1,5 +1,6 @@
 # Multi-client pool for /clonechat Upload Bot & Userbot Account selection
 
+import asyncio
 from dataclasses import dataclass
 from typing import Optional
 
@@ -69,6 +70,8 @@ class ClientPool:
         if self._initialized:
             return
 
+        running_loop = asyncio.get_running_loop()
+
         # 1. Start extra upload bots (no_updates=True so only primary bot polls updates)
         for idx, token in enumerate(self.extra_bot_tokens, start=2):
             try:
@@ -83,6 +86,10 @@ class ClientPool:
                     max_concurrent_transmissions=1,
                     sleep_threshold=30,
                 )
+                try:
+                    extra_bot.loop = running_loop
+                except Exception:
+                    pass
                 await extra_bot.start()
                 self._extra_clients.append(extra_bot)
                 LOGGER(__name__).info(
@@ -104,6 +111,10 @@ class ClientPool:
                     max_concurrent_transmissions=1,
                     sleep_threshold=30,
                 )
+                try:
+                    extra_user.loop = running_loop
+                except Exception:
+                    pass
                 await extra_user.start()
                 self._extra_clients.append(extra_user)
                 LOGGER(__name__).info(

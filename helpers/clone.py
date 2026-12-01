@@ -335,6 +335,22 @@ async def _safe_edit(message: Message, text: str, reply_markup: Optional[InlineK
         LOGGER(__name__).debug(f"Ignored progress edit error: {e}")
 
 
+async def _resolve_chat_with_peer_warmup(client: Client, chat_ref):
+    """Resolve chat_ref, warming the in-memory session peer cache via get_dialogs on miss."""
+    try:
+        return await client.get_chat(chat_ref)
+    except Exception as first_err:
+        # Fresh SESSION_STRING sessions start with an empty peer table until dialogs are scanned
+        if hasattr(client, "get_dialogs"):
+            try:
+                async for _ in client.get_dialogs(limit=250):
+                    pass
+                return await client.get_chat(chat_ref)
+            except Exception:
+                pass
+        raise first_err
+
+
 async def _fetch_forum_topics(client: Client, chat_id: int) -> list[TopicInfo]:
     """Fetch all forum topics using Kurigram high-level API with raw MTProto fallback."""
     topics: dict[int, TopicInfo] = {}
@@ -1384,13 +1400,21 @@ async def handle_clone_text_input(
 
         checking = await message.reply("🔍 **Inspecting source chat & topics...**")
         try:
-            src_chat = await user_entry.client.get_chat(chat_ref)
+            src_chat = await _resolve_chat_with_peer_warmup(user_entry.client, chat_ref)
         except Exception as e:
             await _safe_edit(
                 checking,
                 "**❌ Cannot access source chat.**\n"
                 f"Make sure `{user_entry.label}` has joined this channel/group.\n\n"
                 f"**Details:** `{e}`",
+            )
+            return True
+
+        if getattr(src_chat, "id", None) is None:
+            await _safe_edit(
+                checking,
+                "**❌ Source chat is not joined by the userbot yet.**\n"
+                f"Join this chat with `{user_entry.label}` first, then send its `@username`, `-100id`, or `t.me/c/...` link.",
             )
             return True
 

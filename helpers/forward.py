@@ -175,7 +175,16 @@ async def check_clone_target_permissions(
             u_member = await user_client.get_chat_member(chat.id, "me")
             u_admin, u_info, u_topics, _, u_del = _extract_privileges(u_member, chat.type)
         except Exception:
-            u_admin = False
+            if hasattr(user_client, "get_dialogs"):
+                try:
+                    async for _ in user_client.get_dialogs(limit=250):
+                        pass
+                    u_member = await user_client.get_chat_member(chat.id, "me")
+                    u_admin, u_info, u_topics, _, u_del = _extract_privileges(u_member, chat.type)
+                except Exception:
+                    u_admin = False
+            else:
+                u_admin = False
 
     can_change_info = b_info or u_info
     can_manage_topics = b_topics or u_topics

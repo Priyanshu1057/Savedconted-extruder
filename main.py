@@ -9,7 +9,7 @@ from time import time
 
 from pyleaves import Leaves
 from pyrogram.enums import ParseMode
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.errors import PeerIdInvalid, BadRequest, FloodWait
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
@@ -789,20 +789,38 @@ async def shutdown_extra():
     await client_pool.stop_extra_clients()
 
 
-if __name__ == "__main__":
-    loop = asyncio.get_event_loop()
+async def run_bot():
+    """Start primary userbot, primary bot, and optional extra clients on one shared event loop."""
+    running_loop = asyncio.get_running_loop()
+    for cli in (user, bot):
+        try:
+            cli.loop = running_loop
+        except Exception:
+            pass
+
+    await initialize()
+    await user.start()
+    await bot.start()
+    await client_pool.refresh_registry()
+    LOGGER(__name__).info("Bot Started!")
+
     try:
-        LOGGER(__name__).info("Bot Started!")
-        loop.run_until_complete(initialize())
-        user.start()
-        bot.run()
+        await idle()
+    finally:
+        await shutdown_extra()
+        for cli in (bot, user):
+            try:
+                if getattr(cli, "is_connected", False):
+                    await cli.stop()
+            except Exception:
+                pass
+        LOGGER(__name__).info("Bot Stopped")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run_bot())
     except KeyboardInterrupt:
         pass
     except Exception as err:
         LOGGER(__name__).error(err)
-    finally:
-        try:
-            loop.run_until_complete(shutdown_extra())
-        except Exception:
-            pass
-        LOGGER(__name__).info("Bot Stopped")

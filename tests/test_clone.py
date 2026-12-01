@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import types
 import unittest
@@ -118,6 +119,7 @@ from helpers.clients import mask_phone_number
 from helpers.clone import (
     TopicInfo,
     TopicProgress,
+    _resolve_chat_with_peer_warmup,
     _thread_kwargs,
     build_topic_keyboard_rows,
     calculate_clone_percent,
@@ -219,6 +221,24 @@ class CloneHelperTests(unittest.TestCase):
             self.assertEqual(legacy, {"disable_web_page_preview": True})
         finally:
             msg_helper._LinkPreviewOptions = orig
+
+    def test_resolve_chat_with_peer_warmup(self):
+        class _FakeUserClient:
+            def __init__(self):
+                self.warmed = False
+
+            async def get_chat(self, ref):
+                if not self.warmed:
+                    raise ValueError("Peer id invalid")
+                return SimpleNamespace(id=-10019847261, title="Private Archive")
+
+            async def get_dialogs(self, limit=250):
+                self.warmed = True
+                yield SimpleNamespace(chat=SimpleNamespace(id=-10019847261))
+
+        chat = asyncio.run(_resolve_chat_with_peer_warmup(_FakeUserClient(), -10019847261))
+        self.assertEqual(chat.id, -10019847261)
+        self.assertEqual(chat.title, "Private Archive")
 
 
 if __name__ == "__main__":
