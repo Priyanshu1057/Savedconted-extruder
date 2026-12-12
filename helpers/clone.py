@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left
+from collections import deque
 import math
 import os
 import random
+import re
 from dataclasses import dataclass, field
 from time import time
 from typing import Callable, Optional
@@ -70,6 +73,8 @@ class TopicProgress:
     title: str
     status: str = "waiting"  # waiting | running | done | empty | failed
     uploaded_count: int = 0
+    already_present_count: int = 0
+    reordered_count: int = 0
     skipped_count: int = 0
     failed_count: int = 0
     total_items: int = 0
@@ -78,7 +83,7 @@ class TopicProgress:
 @dataclass
 class TransferStatus:
     """Live telemetry for the detailed downloading/uploading progress screen."""
-    stage: str = "initializing"  # initializing | metadata | creating_topics | scanning | downloading | uploading | sending_text | album_downloading | album_uploading | finishing
+    stage: str = "initializing"  # initializing | metadata | creating_topics | scanning | analyzing | reordering | downloading | uploading | sending_text | album_downloading | album_uploading | finishing
     topic_title: str = ""
     msg_id: int = 0
     item_index: int = 0
@@ -150,6 +155,8 @@ BOT_MAX_CAPTION_LEN = 1024
 BOT_MAX_TEXT_LEN = 4096
 MAX_MEDIA_GROUP_ITEMS = 10
 MAX_FLOODWAIT_RETRIES = 6
+FILE_REFERENCE_REFRESH_SECONDS = 45 * 60  # Proactively refresh message file_references before Telegram's ~1-2h expiry
+MAX_FILE_REFERENCE_RETRIES = 3
 
 
 def is_service_or_empty_message(msg) -> bool:
@@ -327,7 +334,13 @@ def calculate_clone_percent(
             if tp.status in ("done", "empty", "failed"):
                 score += per_topic_weight
             elif tp.status == "running" and tp.total_items > 0:
-                done_items = tp.uploaded_count + tp.skipped_count + tp.failed_count
+                done_items = (
+                    tp.uploaded_count
+                    + tp.reordered_count
+                    + tp.already_present_count
+                    + tp.skipped_count
+                    + tp.failed_count
+                )
                 score += per_topic_weight * min(1.0, done_items / tp.total_items)
     return min(100, max(0, int(round(score))))
 
@@ -367,6 +380,8 @@ def _stage_heading(stage: str) -> str:
         "metadata": "⚙️ Syncing Group Name, Bio & DP",
         "creating_topics": "🗂️ Creating Forum Topics",
         "scanning": "🔍 Scanning Topic Messages",
+        "analyzing": "🔎 Analyzing Target Topic for Missing Files",
+        "reordering": "🔀 Reordering Existing File (No Re-upload)",
         "downloading": "⬇️ Downloading from Source",
         "album_downloading": "⬇️ Downloading Media Album",
         "uploading": "⬆️ Uploading to Target",
@@ -502,11 +517,18 @@ def format_clone_progress_text(
             lines.append(f"• **Status:** {transfer.detail_note}")
 
         total_up = sum(tp.uploaded_count for tp in topic_progress)
+        total_present = sum(tp.already_present_count for tp in topic_progress)
+        total_reordered = sum(tp.reordered_count for tp in topic_progress)
         total_skip = sum(tp.skipped_count for tp in topic_progress)
         total_fail = sum(tp.failed_count for tp in topic_progress)
-        lines.append(
-            f"• **Totals:** `{total_up}` uploaded · `{total_skip}` skipped · `{total_fail}` failed"
-        )
+        totals_parts = [f"`{total_up}` uploaded"]
+        if total_present > 0:
+            totals_parts.append(f"`{total_present}` already present")
+        if total_reordered > 0:
+            totals_parts.append(f"`{total_reordered}` reordered")
+        totals_parts.append(f"`{total_skip}` skipped")
+        totals_parts.append(f"`{total_fail}` failed")
+        lines.append(f"• **Totals:** {' · '.join(totals_parts)}")
         if transfer.total_downloaded_bytes > 0 or transfer.total_uploaded_bytes > 0:
             lines.append(
                 f"• **Data:** ↓ `{get_readable_file_size(transfer.total_downloaded_bytes)}` · "
@@ -527,16 +549,41 @@ def format_clone_progress_text(
             lines.append(f"• **# {tp.title}** — Waiting...")
         elif tp.status == "running":
             total_part = f"/{tp.total_items}" if tp.total_items else ""
-            lines.append(
-                f"• **# {tp.title}** — `{tp.uploaded_count}{total_part}` uploaded..."
-            )
+            if tp.already_present_count > 0 or tp.reordered_count > 0:
+                seg = [f"`{tp.uploaded_count}` uploaded"]
+                if tp.already_present_count > 0:
+                    seg.append(f"`{tp.already_present_count}` already present")
+                if tp.reordered_count > 0:
+                    seg.append(f"`{tp.reordered_count}` reordered")
+                lines.append(
+                    f"• **# {tp.title}** — {' · '.join(seg)} (of `{tp.total_items}`)..."
+                )
+            else:
+                lines.append(
+                    f"• **# {tp.title}** — `{tp.uploaded_count}{total_part}` uploaded..."
+                )
         elif tp.status == "empty":
             lines.append(f"• **# {tp.title}** — Cloned · Empty (kept clean) **[DONE]**")
         elif tp.status == "done":
-            noun = "file" if tp.uploaded_count == 1 else "files"
-            lines.append(
-                f"• **# {tp.title}** — `{tp.uploaded_count}` {noun} uploaded **[DONE]**"
-            )
+            if tp.uploaded_count == 0 and tp.reordered_count == 0 and tp.already_present_count > 0:
+                lines.append(
+                    f"• **# {tp.title}** — Already synced (`{tp.already_present_count}` present) **[DONE]**"
+                )
+            elif tp.already_present_count > 0 or tp.reordered_count > 0:
+                noun = "file" if tp.uploaded_count == 1 else "files"
+                seg = [f"`{tp.uploaded_count}` {noun} uploaded"]
+                if tp.already_present_count > 0:
+                    seg.append(f"`{tp.already_present_count}` already present")
+                if tp.reordered_count > 0:
+                    seg.append(f"`{tp.reordered_count}` reordered")
+                lines.append(
+                    f"• **# {tp.title}** — {' · '.join(seg)} **[DONE]**"
+                )
+            else:
+                noun = "file" if tp.uploaded_count == 1 else "files"
+                lines.append(
+                    f"• **# {tp.title}** — `{tp.uploaded_count}` {noun} uploaded **[DONE]**"
+                )
         else:
             lines.append(
                 f"• **# {tp.title}** — `{tp.uploaded_count}` uploaded, `{tp.failed_count}` failed **[DONE]**"
@@ -559,6 +606,8 @@ def format_completion_summary(
     total_uploaded_bytes: int = 0,
 ) -> str:
     total_uploaded = sum(tp.uploaded_count for tp in topic_progress)
+    total_present = sum(tp.already_present_count for tp in topic_progress)
+    total_reordered = sum(tp.reordered_count for tp in topic_progress)
     total_skipped = sum(tp.skipped_count for tp in topic_progress)
     total_failed = sum(tp.failed_count for tp in topic_progress)
     topic_count = len(topic_progress)
@@ -576,10 +625,16 @@ def format_completion_summary(
         f"• **Source:** `{source_title}`",
         f"• **Target:** `{target_title}`",
         f"• **Uploaded:** `{total_uploaded}` item(s)",
+    ]
+    if total_present > 0:
+        lines.append(f"• **Already Present:** `{total_present}` item(s) (duplicates skipped)")
+    if total_reordered > 0:
+        lines.append(f"• **Reordered In-Target:** `{total_reordered}` item(s) (forwarded without sender name · 0 re-upload)")
+    lines.extend([
         f"• **Skipped:** `{total_skipped}` (empty/service)",
         f"• **Failed:** `{total_failed}` error(s)",
         f"• **Time:** `{get_readable_time(int(elapsed_seconds))}`",
-    ]
+    ])
     if total_downloaded_bytes > 0 or total_uploaded_bytes > 0:
         lines.append(
             f"• **Data:** ↓ `{get_readable_file_size(total_downloaded_bytes)}` · "
@@ -593,6 +648,18 @@ def format_completion_summary(
             break
         if tp.status == "empty":
             lines.append(f"• **# {tp.title}** — Empty (kept clean)")
+        elif tp.uploaded_count == 0 and tp.reordered_count == 0 and tp.already_present_count > 0:
+            lines.append(
+                f"• **# {tp.title}** — Already synced (`{tp.already_present_count}` present)"
+            )
+        elif tp.already_present_count > 0 or tp.reordered_count > 0:
+            noun = "item" if tp.uploaded_count == 1 else "items"
+            seg = [f"`{tp.uploaded_count}` {noun} uploaded"]
+            if tp.already_present_count > 0:
+                seg.append(f"`{tp.already_present_count}` already present")
+            if tp.reordered_count > 0:
+                seg.append(f"`{tp.reordered_count}` reordered")
+            lines.append(f"• **# {tp.title}** — {', '.join(seg)}")
         else:
             noun = "item" if tp.uploaded_count == 1 else "items"
             lines.append(f"• **# {tp.title}** — `{tp.uploaded_count}` {noun} uploaded")
@@ -1227,6 +1294,725 @@ async def _fetch_messages_by_ids(
     return [messages_by_id[k] for k in sorted(messages_by_id)]
 
 
+_AUTO_NUMERIC_FILENAME_RE = re.compile(r"^\d+(?:\.[a-z0-9]{1,5})?$")
+LARGE_MEDIA_EXACT_SIZE_THRESHOLD = 1024 * 1024  # 1 MiB
+
+
+def _normalize_topic_title(title: Optional[str]) -> str:
+    """Normalize a forum topic title for reliable source-to-target matching."""
+    return " ".join((title or "").strip().lower().split())
+
+
+def _normalize_sync_text(text: Optional[str]) -> str:
+    """Normalize text/caption for reliable source-vs-target duplicate comparison."""
+    if not text:
+        return ""
+    cleaned = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    lines = [" ".join(line.split()) for line in cleaned.split("\n")]
+    return "\n".join(lines).strip()
+
+
+def _is_auto_numeric_filename(filename: str) -> bool:
+    return bool(_AUTO_NUMERIC_FILENAME_RE.match(filename or ""))
+
+
+def _message_sync_keys(msg) -> list[tuple]:
+    """Build ordered canonical comparison keys (strongest -> fallback) for a clonable message."""
+    if is_service_or_empty_message(msg):
+        return []
+
+    keys: list[tuple] = []
+    raw_caption, _ = get_raw_text(getattr(msg, "caption", None), None)
+    cap_chunks = _split_text_chunks(raw_caption, BOT_MAX_CAPTION_LEN) if raw_caption else []
+    norm_cap = _normalize_sync_text(cap_chunks[0]) if cap_chunks else ""
+
+    # 1. File-based media (video, document, audio, animation)
+    for attr in ("video", "document", "audio", "animation"):
+        media_obj = getattr(msg, attr, None)
+        if not media_obj:
+            continue
+
+        fuid = getattr(media_obj, "file_unique_id", None)
+        if fuid:
+            keys.append((attr, "fuid", str(fuid)))
+
+        raw_fname = getattr(media_obj, "file_name", None) or ""
+        norm_fname = os.path.basename(str(raw_fname)).strip().lower() if raw_fname else ""
+        msg_id = int(getattr(msg, "id", 0) or 0)
+        default_ext = {"video": ".mp4", "audio": ".mp3", "animation": ".gif", "document": ""}.get(attr, "")
+        eff_fname = norm_fname or (f"{msg_id}{default_ext}" if msg_id > 0 else "")
+        fsize = int(getattr(media_obj, "file_size", 0) or 0)
+        duration = int(getattr(media_obj, "duration", 0) or 0)
+        is_descriptive = bool(norm_fname and not _is_auto_numeric_filename(norm_fname))
+
+        if is_descriptive and fsize > 0:
+            keys.append((attr, "name_size", norm_fname, fsize))
+        if eff_fname and fsize > 0:
+            keys.append((attr, "eff_name_size", eff_fname, fsize))
+        if is_descriptive and norm_cap:
+            keys.append((attr, "name_cap", norm_fname, norm_cap))
+        if is_descriptive and duration > 0:
+            keys.append((attr, "name_dur", norm_fname, duration))
+        if fsize > 0 and norm_cap:
+            keys.append((attr, "size_cap", fsize, norm_cap))
+        if fsize > 0 and duration > 0:
+            keys.append((attr, "size_dur", fsize, duration))
+        if is_descriptive and fsize == 0 and duration == 0:
+            keys.append((attr, "name_only", norm_fname))
+        if fsize >= LARGE_MEDIA_EXACT_SIZE_THRESHOLD:
+            keys.append((attr, "large_size", fsize))
+        elif fsize > 0 and not is_descriptive and not norm_cap and duration == 0:
+            keys.append((attr, "size_only", fsize))
+        return keys
+
+    # 2. Voice & Video Note
+    for attr in ("voice", "video_note"):
+        media_obj = getattr(msg, attr, None)
+        if not media_obj:
+            continue
+        fuid = getattr(media_obj, "file_unique_id", None)
+        if fuid:
+            keys.append((attr, "fuid", str(fuid)))
+        fsize = int(getattr(media_obj, "file_size", 0) or 0)
+        duration = int(getattr(media_obj, "duration", 0) or 0)
+        if fsize > 0 and duration > 0:
+            keys.append((attr, "size_dur", fsize, duration))
+        if duration > 0 and norm_cap:
+            keys.append((attr, "dur_cap", duration, norm_cap))
+        if fsize > 0:
+            keys.append((attr, "size", fsize))
+        elif duration > 0:
+            keys.append((attr, "dur", duration))
+        return keys
+
+    # 3. Photo (resilient to Telegram JPEG re-compression size drift)
+    photo = getattr(msg, "photo", None)
+    if photo:
+        fuid = getattr(photo, "file_unique_id", None)
+        if fuid:
+            keys.append(("photo", "fuid", str(fuid)))
+        w = int(getattr(photo, "width", 0) or 0)
+        h = int(getattr(photo, "height", 0) or 0)
+        fsize = int(getattr(photo, "file_size", 0) or 0)
+        if norm_cap and w > 0 and h > 0:
+            keys.append(("photo", "cap_dim", norm_cap, w, h))
+        if norm_cap:
+            keys.append(("photo", "cap", norm_cap))
+        if fsize > 0 and w > 0 and h > 0:
+            keys.append(("photo", "size_dim", fsize, w, h))
+        if not norm_cap and w > 0 and h > 0:
+            keys.append(("photo", "dim", w, h))
+        if fsize > 0:
+            keys.append(("photo", "size", fsize))
+        return keys
+
+    # 4. Sticker
+    sticker = getattr(msg, "sticker", None)
+    if sticker:
+        fuid = getattr(sticker, "file_unique_id", None)
+        if fuid:
+            keys.append(("sticker", "fuid", str(fuid)))
+        keys.append((
+            "sticker",
+            "meta",
+            getattr(sticker, "emoji", "") or "",
+            getattr(sticker, "set_name", "") or "",
+            int(getattr(sticker, "file_size", 0) or 0),
+        ))
+        return keys
+
+    # 5. Structured messages (Poll, Venue, Location, Contact, Dice)
+    poll = getattr(msg, "poll", None)
+    if poll:
+        q = _normalize_sync_text(getattr(poll, "question", ""))
+        opts = tuple(
+            _normalize_sync_text(getattr(o, "text", ""))
+            for o in (getattr(poll, "options", None) or [])
+        )
+        keys.append(("poll", q, opts))
+        return keys
+
+    venue = getattr(msg, "venue", None)
+    if venue:
+        loc = getattr(venue, "location", None)
+        lat = round(float(getattr(loc, "latitude", 0.0) or 0.0), 4)
+        lon = round(float(getattr(loc, "longitude", 0.0) or 0.0), 4)
+        keys.append((
+            "venue",
+            _normalize_sync_text(getattr(venue, "title", "")),
+            _normalize_sync_text(getattr(venue, "address", "")),
+            lat,
+            lon,
+        ))
+        return keys
+
+    location = getattr(msg, "location", None)
+    if location:
+        keys.append((
+            "location",
+            round(float(getattr(location, "latitude", 0.0) or 0.0), 4),
+            round(float(getattr(location, "longitude", 0.0) or 0.0), 4),
+        ))
+        return keys
+
+    contact = getattr(msg, "contact", None)
+    if contact:
+        phone_digits = re.sub(r"\D+", "", str(getattr(contact, "phone_number", "") or ""))
+        keys.append(("contact", phone_digits, _normalize_sync_text(getattr(contact, "first_name", ""))))
+        return keys
+
+    dice = getattr(msg, "dice", None)
+    if dice:
+        keys.append(("dice", str(getattr(dice, "emoji", "") or "")))
+        return keys
+
+    # 6. Pure text message (matches exact text OR first <=4096-char split chunk)
+    raw_text, _ = get_raw_text(getattr(msg, "text", None), None)
+    txt = raw_text or raw_caption
+    if txt:
+        norm_full = _normalize_sync_text(txt)
+        if norm_full:
+            keys.append(("text", "full", norm_full))
+        chunks = _split_text_chunks(txt, BOT_MAX_TEXT_LEN)
+        if chunks:
+            norm_first = _normalize_sync_text(chunks[0])
+            if norm_first:
+                keys.append(("text", "chunk0", norm_first))
+    return keys
+
+
+class TargetTopicInventory:
+    """One-to-one multiset index of messages already present in a target topic.
+
+    Each existing target message occupies a single slot that can be consumed at most
+    once, preventing both duplicate re-uploads and false skipping when a source topic
+    legitimately contains multiple copies of an item.
+    """
+
+    def __init__(self, target_messages: list[Message]):
+        self._key_to_slots: dict[tuple, list[int]] = {}
+        self._consumed_slots: set[int] = set()
+        self.total_indexed: int = 0
+
+        for slot_id, msg in enumerate(target_messages):
+            keys = _message_sync_keys(msg)
+            if not keys:
+                continue
+            self.total_indexed += 1
+            for k in keys:
+                self._key_to_slots.setdefault(k, []).append(slot_id)
+
+    def consume_match(self, source_msg) -> bool:
+        """Return True and consume one matching target slot if source_msg already exists."""
+        if self.total_indexed == 0:
+            return False
+
+        keys = _message_sync_keys(source_msg)
+        for k in keys:
+            slots = self._key_to_slots.get(k)
+            if not slots:
+                continue
+            for slot_id in slots:
+                if slot_id not in self._consumed_slots:
+                    self._consumed_slots.add(slot_id)
+                    return True
+        return False
+
+
+def _filter_missing_topic_messages(
+    source_messages: list[Message],
+    target_messages: list[Message],
+) -> tuple[list[Message], int]:
+    """Compare source topic messages against existing target topic messages.
+
+    Returns `(missing_messages, already_present_count)` in chronological source order.
+    """
+    if not target_messages:
+        return list(source_messages), 0
+
+    inventory = TargetTopicInventory(target_messages)
+    missing: list[Message] = []
+    already_present = 0
+    for msg in source_messages:
+        if inventory.consume_match(msg):
+            already_present += 1
+        else:
+            missing.append(msg)
+    return missing, already_present
+
+
+@dataclass
+class TopicSyncAction:
+    """Single ordered step to bring a target topic into exact source sequence."""
+    action: str  # "upload" (from source) | "repost" (forward from target without sender name, then delete old)
+    source_msg: Message
+    target_msg_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class TopicSyncPlan:
+    """Plan for syncing an existing target topic to match source in exact sequence."""
+    actions: list[TopicSyncAction]
+    missing_messages: list[Message]
+    already_present_count: int
+    repost_count: int
+    stray_delete_target_ids: list[int]
+    delete_target_ids: list[int]
+    in_exact_order: bool = True
+
+
+def _expected_continuation_texts(msg) -> list[str]:
+    """Return normalized follow-up text chunks generated when cloning msg (caption overflow or >4096 text)."""
+    has_media = any(
+        getattr(msg, attr, None)
+        for attr in (
+            "photo",
+            "video",
+            "audio",
+            "document",
+            "voice",
+            "video_note",
+            "animation",
+            "sticker",
+        )
+    )
+    if has_media:
+        raw_caption, _ = get_raw_text(getattr(msg, "caption", None), None)
+        if raw_caption and len(raw_caption) > BOT_MAX_CAPTION_LEN:
+            cap_parts = _split_text_chunks(raw_caption, BOT_MAX_CAPTION_LEN)
+            overflow = "\n".join(cap_parts[1:])
+            return [
+                _normalize_sync_text(chunk)
+                for chunk in _split_text_chunks(overflow, BOT_MAX_TEXT_LEN)
+                if _normalize_sync_text(chunk)
+            ]
+        return []
+
+    raw_text, _ = get_raw_text(getattr(msg, "text", None), None)
+    if raw_text and len(raw_text) > BOT_MAX_TEXT_LEN:
+        parts = _split_text_chunks(raw_text, BOT_MAX_TEXT_LEN)
+        return [
+            _normalize_sync_text(chunk)
+            for chunk in parts[1:]
+            if _normalize_sync_text(chunk)
+        ]
+    return []
+
+
+def _is_pure_text_matching(msg, expected_norm_text: str) -> bool:
+    """Return True if msg is a pure text message matching expected_norm_text."""
+    if not expected_norm_text or is_service_or_empty_message(msg):
+        return False
+    has_media = any(
+        getattr(msg, attr, None)
+        for attr in (
+            "photo",
+            "video",
+            "audio",
+            "document",
+            "voice",
+            "video_note",
+            "animation",
+            "sticker",
+            "poll",
+            "location",
+            "venue",
+            "contact",
+            "dice",
+        )
+    )
+    if has_media:
+        return False
+    raw_text, _ = get_raw_text(getattr(msg, "text", None), None)
+    return _normalize_sync_text(raw_text) == expected_norm_text
+
+
+def _plan_ordered_topic_sync(
+    source_messages: list[Message],
+    target_messages: list[Message],
+) -> TopicSyncPlan:
+    """Compute the optimal zero-reupload exact-sequence sync plan for an existing target topic.
+
+    Strategy:
+      1. Keep the longest contiguous prefix of `source_messages` that already appears in
+         exact chronological order inside `target_messages` (including split caption/text
+         continuation chunks) completely untouched.
+      2. For every remaining source message after that prefix, in exact source order:
+         - If it ALREADY exists among the unused out-of-order target messages, schedule a
+           server-side `"repost"` action (forward from target to target WITHOUT sender
+           name, then delete the old target copy right after — 0 download / 0 upload).
+         - Only if it is genuinely absent from the target, schedule an `"upload"` action.
+      3. Any remaining unclaimed target messages are genuine stray duplicates and go into
+         `stray_delete_target_ids` for cleanup.
+    """
+    if not target_messages:
+        actions = [TopicSyncAction(action="upload", source_msg=m) for m in source_messages]
+        return TopicSyncPlan(
+            actions=actions,
+            missing_messages=list(source_messages),
+            already_present_count=0,
+            repost_count=0,
+            stray_delete_target_ids=[],
+            delete_target_ids=[],
+            in_exact_order=True,
+        )
+
+    key_to_indices: dict[tuple, list[int]] = {}
+    for t_idx, t_msg in enumerate(target_messages):
+        for k in _message_sync_keys(t_msg):
+            key_to_indices.setdefault(k, []).append(t_idx)
+
+    kept_target_indices: set[int] = set()
+    t_cursor = 0
+    matched_prefix_len = 0
+
+    for src_msg in source_messages:
+        src_keys = _message_sync_keys(src_msg)
+        found_idx: Optional[int] = None
+
+        for k in src_keys:
+            positions = key_to_indices.get(k)
+            if not positions:
+                continue
+            pos_i = bisect_left(positions, t_cursor)
+            if pos_i < len(positions):
+                found_idx = positions[pos_i]
+                break
+
+        if found_idx is None:
+            # First divergence point: remaining source messages will be either uploaded
+            # (if absent) or server-side reposted without sender name (if present out of order).
+            break
+
+        kept_target_indices.add(found_idx)
+        t_cursor = found_idx + 1
+        matched_prefix_len += 1
+
+        # Preserve any expected follow-up text chunks (split >1024 caption or >4096 text)
+        for cont_norm in _expected_continuation_texts(src_msg):
+            if t_cursor < len(target_messages) and _is_pure_text_matching(
+                target_messages[t_cursor], cont_norm
+            ):
+                kept_target_indices.add(t_cursor)
+                t_cursor += 1
+            else:
+                break
+
+    # Build pool of unused target indices for zero-reupload server-side reordering
+    unused_key_to_indices: dict[tuple, deque[int]] = {}
+    for t_idx, t_msg in enumerate(target_messages):
+        if t_idx in kept_target_indices:
+            continue
+        for k in _message_sync_keys(t_msg):
+            unused_key_to_indices.setdefault(k, deque()).append(t_idx)
+
+    claimed_target_indices: set[int] = set(kept_target_indices)
+    actions: list[TopicSyncAction] = []
+    missing_messages: list[Message] = []
+    repost_count = 0
+
+    for src_msg in source_messages[matched_prefix_len:]:
+        src_keys = _message_sync_keys(src_msg)
+        matched_t_idx: Optional[int] = None
+
+        for k in src_keys:
+            q = unused_key_to_indices.get(k)
+            if not q:
+                continue
+            while q and q[0] in claimed_target_indices:
+                q.popleft()
+            if q:
+                matched_t_idx = q.popleft()
+                break
+
+        if matched_t_idx is not None:
+            claimed_target_indices.add(matched_t_idx)
+            repost_ids: list[int] = []
+            mid = getattr(target_messages[matched_t_idx], "id", None)
+            if isinstance(mid, int) and mid > 0:
+                repost_ids.append(mid)
+
+            # Capture any immediately following unclaimed continuation chunks
+            next_idx = matched_t_idx + 1
+            for cont_norm in _expected_continuation_texts(src_msg):
+                if (
+                    next_idx < len(target_messages)
+                    and next_idx not in claimed_target_indices
+                    and _is_pure_text_matching(target_messages[next_idx], cont_norm)
+                ):
+                    claimed_target_indices.add(next_idx)
+                    cmid = getattr(target_messages[next_idx], "id", None)
+                    if isinstance(cmid, int) and cmid > 0:
+                        repost_ids.append(cmid)
+                    next_idx += 1
+                else:
+                    break
+
+            if repost_ids:
+                actions.append(
+                    TopicSyncAction(
+                        action="repost",
+                        source_msg=src_msg,
+                        target_msg_ids=repost_ids,
+                    )
+                )
+                repost_count += 1
+            else:
+                actions.append(TopicSyncAction(action="upload", source_msg=src_msg))
+                missing_messages.append(src_msg)
+        else:
+            actions.append(TopicSyncAction(action="upload", source_msg=src_msg))
+            missing_messages.append(src_msg)
+
+    stray_delete_target_ids: list[int] = []
+    delete_target_ids: list[int] = []
+    for t_idx, t_msg in enumerate(target_messages):
+        mid = getattr(t_msg, "id", None)
+        if not (isinstance(mid, int) and mid > 0):
+            continue
+        if t_idx not in kept_target_indices:
+            delete_target_ids.append(mid)
+        if t_idx not in claimed_target_indices:
+            stray_delete_target_ids.append(mid)
+
+    return TopicSyncPlan(
+        actions=actions,
+        missing_messages=missing_messages,
+        already_present_count=matched_prefix_len,
+        repost_count=repost_count,
+        stray_delete_target_ids=stray_delete_target_ids,
+        delete_target_ids=delete_target_ids,
+        in_exact_order=(len(delete_target_ids) == 0),
+    )
+
+
+async def _delete_target_messages(
+    upload_bot: Client,
+    user_client: Optional[Client],
+    target_chat_id: int,
+    msg_ids: list[int],
+    cancel_event: Optional[asyncio.Event] = None,
+) -> bool:
+    """Delete out-of-order or duplicate target messages in chunks of 100."""
+    if not msg_ids:
+        return True
+
+    clients = [c for c in (upload_bot, user_client) if c is not None and hasattr(c, "delete_messages")]
+    if not clients:
+        return False
+
+    for i in range(0, len(msg_ids), 100):
+        chunk = msg_ids[i : i + 100]
+        chunk_deleted = False
+        for client in clients:
+            try:
+                await _call_with_floodwait(
+                    lambda c=client, ids=chunk: c.delete_messages(target_chat_id, ids),
+                    cancel_event=cancel_event,
+                )
+                chunk_deleted = True
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                LOGGER(__name__).warning(
+                    f"delete_messages failed on {target_chat_id} with {getattr(client, 'name', client)}: {e}"
+                )
+        if not chunk_deleted:
+            return False
+    return True
+
+
+async def _repost_target_messages_without_sender(
+    upload_bot: Client,
+    user_client: Optional[Client],
+    target_chat_id: int,
+    target_msg_ids: list[int],
+    target_is_forum: bool,
+    target_topic_id: Optional[int],
+    userbot_can_post: bool = False,
+    is_album: bool = False,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> bool:
+    """Forward existing target message(s) back into the target topic WITHOUT sender name.
+
+    Server-side Telegram operation (0 download / 0 upload) so out-of-order files already
+    present in the target can be moved to the exact source sequence instantly before
+    deleting the old copies.
+
+    3-tier fallback across upload_bot (and user_client if allowed to post):
+      1. High-level client.forward_messages(..., hide_sender_name=True)
+      2. Raw MTProto messages.ForwardMessages(..., drop_author=True, top_msg_id=...)
+      3. High-level client.copy_media_group (for albums) / client.copy_message
+    """
+    clean_ids = [mid for mid in target_msg_ids if isinstance(mid, int) and mid > 0]
+    if not clean_ids:
+        return False
+
+    clients: list[Client] = []
+    if upload_bot is not None:
+        clients.append(upload_bot)
+    if userbot_can_post and user_client is not None and user_client is not upload_bot:
+        clients.append(user_client)
+    if not clients:
+        return False
+
+    thread_kwargs = _thread_kwargs(target_is_forum, target_topic_id)
+    top_msg_id = (
+        target_topic_id
+        if (target_is_forum and target_topic_id is not None and target_topic_id != 1)
+        else None
+    )
+
+    for client in clients:
+        # Tier 1: High-level forward_messages with hide_sender_name=True
+        if hasattr(client, "forward_messages"):
+            try:
+                all_chunks_ok = True
+                for i in range(0, len(clean_ids), 100):
+                    chunk = clean_ids[i : i + 100]
+                    ids_arg = chunk if len(chunk) > 1 else chunk[0]
+                    await _call_with_floodwait(
+                        lambda c=client, arg=ids_arg: c.forward_messages(
+                            chat_id=target_chat_id,
+                            from_chat_id=target_chat_id,
+                            message_ids=arg,
+                            hide_sender_name=True,
+                            **thread_kwargs,
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                if all_chunks_ok:
+                    return True
+            except asyncio.CancelledError:
+                raise
+            except TypeError:
+                # Pyrogram variant without hide_sender_name kwarg -> try raw ForwardMessages(drop_author=True)
+                pass
+            except Exception as e:
+                LOGGER(__name__).debug(
+                    f"forward_messages(hide_sender_name=True) failed on {target_chat_id} "
+                    f"with {getattr(client, 'name', client)}: {e}"
+                )
+
+        # Tier 2: Raw MTProto messages.ForwardMessages(drop_author=True)
+        if (
+            hasattr(client, "invoke")
+            and hasattr(client, "resolve_peer")
+            and hasattr(raw.functions.messages, "ForwardMessages")
+        ):
+            try:
+                peer = await _call_with_floodwait(
+                    lambda c=client: c.resolve_peer(target_chat_id),
+                    cancel_event=cancel_event,
+                )
+                for i in range(0, len(clean_ids), 100):
+                    chunk = clean_ids[i : i + 100]
+                    fwd_kwargs = {
+                        "from_peer": peer,
+                        "id": list(chunk),
+                        "random_id": [random.randint(1, 2**63 - 1) for _ in chunk],
+                        "to_peer": peer,
+                        "drop_author": True,
+                    }
+                    if top_msg_id is not None:
+                        fwd_kwargs["top_msg_id"] = top_msg_id
+                    await _call_with_floodwait(
+                        lambda c=client, kw=fwd_kwargs: c.invoke(
+                            raw.functions.messages.ForwardMessages(**kw)
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                LOGGER(__name__).debug(
+                    f"raw ForwardMessages(drop_author=True) failed on {target_chat_id} "
+                    f"with {getattr(client, 'name', client)}: {e}"
+                )
+
+        # Tier 3: High-level copy_media_group (albums) / copy_message (single or sequential)
+        if is_album and len(clean_ids) > 1 and hasattr(client, "copy_media_group"):
+            try:
+                await _call_with_floodwait(
+                    lambda c=client, first_id=clean_ids[0]: c.copy_media_group(
+                        chat_id=target_chat_id,
+                        from_chat_id=target_chat_id,
+                        message_id=first_id,
+                        **thread_kwargs,
+                    ),
+                    cancel_event=cancel_event,
+                )
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                LOGGER(__name__).debug(
+                    f"copy_media_group failed on {target_chat_id} "
+                    f"with {getattr(client, 'name', client)}: {e}"
+                )
+        elif hasattr(client, "copy_message"):
+            try:
+                for mid in clean_ids:
+                    await _call_with_floodwait(
+                        lambda c=client, m_id=mid: c.copy_message(
+                            chat_id=target_chat_id,
+                            from_chat_id=target_chat_id,
+                            message_id=m_id,
+                            **thread_kwargs,
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                LOGGER(__name__).debug(
+                    f"copy_message failed on {target_chat_id} "
+                    f"with {getattr(client, 'name', client)}: {e}"
+                )
+
+    return False
+
+
+async def _collect_existing_target_messages(
+    user_client: Client,
+    target_chat_id: int,
+    target_topic_id: Optional[int],
+    target_is_forum: bool,
+    history_index_cache: Optional[dict[str, dict[int, list[int]]]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> list[Message]:
+    """Scan an already-existing target topic/chat and return its clonable messages."""
+    effective_tid = target_topic_id if (target_is_forum and target_topic_id) else (1 if target_is_forum else 0)
+    try:
+        target_ids = await _collect_topic_message_ids(
+            user_client,
+            target_chat_id,
+            effective_tid,
+            target_is_forum,
+            history_index_cache=history_index_cache,
+            cancel_event=cancel_event,
+        )
+        if not target_ids:
+            return []
+        target_msgs = await _fetch_messages_by_ids(
+            user_client,
+            target_chat_id,
+            target_ids,
+            cancel_event=cancel_event,
+        )
+        return [m for m in target_msgs if not is_service_or_empty_message(m)]
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        LOGGER(__name__).warning(
+            f"Could not analyze existing target topic {effective_tid} in {target_chat_id}: {e}"
+        )
+        return []
+
+
 def _thread_kwargs(target_is_forum: bool, target_topic_id: Optional[int]) -> dict:
     """Pass message_thread_id only for non-General forum topics (Telegram routes None to General)."""
     if target_is_forum and target_topic_id and target_topic_id != 1:
@@ -1288,6 +2074,101 @@ async def _invoke_with_optional_progress(fn: Callable, progress_cb, **kwargs):
         return await fn(**kwargs)
 
 
+def _is_file_reference_expired(exc: BaseException) -> bool:
+    """Return True when Telegram rejects a download due to an expired/invalid file_reference."""
+    cls_name = type(exc).__name__
+    if cls_name in ("FileReferenceExpired", "FileReferenceInvalid"):
+        return True
+    err_upper = str(exc).upper()
+    return "FILE_REFERENCE_EXPIRED" in err_upper or "FILE_REFERENCE_INVALID" in err_upper
+
+
+async def _refresh_source_message(
+    user_client: Client,
+    msg: Message,
+    source_chat_id: Optional[int] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> Optional[Message]:
+    """Re-fetch a single source Message from Telegram to obtain a fresh file_reference."""
+    chat_id = source_chat_id
+    if chat_id is None:
+        chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    msg_id = getattr(msg, "id", None)
+    if chat_id is None or not msg_id:
+        return None
+
+    refreshed = await _call_with_floodwait(
+        lambda: user_client.get_messages(chat_id, msg_id),
+        cancel_event=cancel_event,
+    )
+    if isinstance(refreshed, list):
+        for item in refreshed:
+            if item is not None and getattr(item, "id", None) == msg_id:
+                return item
+        return refreshed[0] if refreshed else None
+    return refreshed
+
+
+async def _download_message_media_with_refresh(
+    user_client: Client,
+    msg: Message,
+    download_path: str,
+    dl_cb,
+    source_chat_id: Optional[int] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    transfer: Optional[TransferStatus] = None,
+    on_progress: Optional[Callable[[bool], None]] = None,
+    max_refreshes: int = MAX_FILE_REFERENCE_RETRIES,
+) -> tuple[Optional[str], Message]:
+    """Download media and automatically re-fetch the source message on FILE_REFERENCE_EXPIRED."""
+    cur_msg = msg
+    for refresh_attempt in range(max_refreshes + 1):
+        try:
+            async def _do_download(m=cur_msg):
+                if hasattr(m, "download"):
+                    return await _invoke_with_optional_progress(
+                        m.download, dl_cb, file_name=download_path
+                    )
+                return await _invoke_with_optional_progress(
+                    user_client.download_media, dl_cb, message=m, file_name=download_path
+                )
+
+            media_path = await _call_with_floodwait(_do_download, cancel_event=cancel_event)
+            return media_path, cur_msg
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not _is_file_reference_expired(e) or refresh_attempt >= max_refreshes:
+                raise
+            LOGGER(__name__).warning(
+                f"File reference expired for msg {getattr(cur_msg, 'id', '?')}; "
+                f"re-fetching from source chat (attempt {refresh_attempt + 1}/{max_refreshes})"
+            )
+            if download_path and os.path.exists(download_path):
+                cleanup_download(download_path)
+            if transfer is not None:
+                transfer.current_bytes = 0
+                transfer.speed_bps = 0.0
+                transfer.eta_seconds = 0
+                transfer.detail_note = (
+                    f"Refreshing expired file reference ({refresh_attempt + 1}/{max_refreshes})..."
+                )
+                if on_progress is not None:
+                    on_progress(True)
+            refreshed = await _refresh_source_message(
+                user_client,
+                cur_msg,
+                source_chat_id=source_chat_id,
+                cancel_event=cancel_event,
+            )
+            if refreshed is None or is_service_or_empty_message(refreshed):
+                raise
+            cur_msg = refreshed
+            if transfer is not None:
+                transfer.detail_note = "File reference refreshed · resuming download"
+    return None, cur_msg
+
+
 async def _clone_single_message(
     user_client: Client,
     upload_bot: Client,
@@ -1300,6 +2181,7 @@ async def _clone_single_message(
     cancel_event: Optional[asyncio.Event] = None,
     transfer: Optional[TransferStatus] = None,
     on_progress: Optional[Callable[[bool], None]] = None,
+    source_chat_id: Optional[int] = None,
 ) -> bool:
     """Download a single message from source via userbot and upload it to exact target topic."""
     if is_service_or_empty_message(src_msg):
@@ -1482,11 +2364,15 @@ async def _clone_single_message(
             dl_cb = _make_transfer_progress_cb(
                 transfer, "downloading", on_progress, cancel_event=cancel_event, stop_client=user_client
             )
-            media_path = await _call_with_floodwait(
-                lambda: _invoke_with_optional_progress(
-                    src_msg.download, dl_cb, file_name=download_path
-                ),
+            media_path, src_msg = await _download_message_media_with_refresh(
+                user_client,
+                src_msg,
+                download_path,
+                dl_cb,
+                source_chat_id=source_chat_id,
                 cancel_event=cancel_event,
+                transfer=transfer,
+                on_progress=on_progress,
             )
 
             if not media_path or not os.path.exists(media_path) or os.path.getsize(media_path) == 0:
@@ -1664,6 +2550,7 @@ async def _clone_media_group(
     cancel_event: Optional[asyncio.Event] = None,
     transfer: Optional[TransferStatus] = None,
     on_progress: Optional[Callable[[bool], None]] = None,
+    source_chat_id: Optional[int] = None,
 ) -> int:
     """Download and upload a Telegram media album into the exact target topic."""
     t_kw = _thread_kwargs(target_is_forum, target_topic_id)
@@ -1691,6 +2578,7 @@ async def _clone_media_group(
                     cancel_event=cancel_event,
                     transfer=transfer,
                     on_progress=on_progress,
+                    source_chat_id=source_chat_id,
                 )
                 if ok:
                     total_sent += 1
@@ -1716,11 +2604,15 @@ async def _clone_media_group(
                 dl_cb = _make_transfer_progress_cb(
                     transfer, "album_downloading", on_progress, cancel_event=cancel_event, stop_client=user_client
                 )
-                path = await _call_with_floodwait(
-                    lambda m=msg, p=dl_path, cb=dl_cb: _invoke_with_optional_progress(
-                        m.download, cb, file_name=p
-                    ),
+                path, msg = await _download_message_media_with_refresh(
+                    user_client,
+                    msg,
+                    dl_path,
+                    dl_cb,
+                    source_chat_id=source_chat_id,
                     cancel_event=cancel_event,
+                    transfer=transfer,
+                    on_progress=on_progress,
                 )
                 if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
                     continue
@@ -1768,6 +2660,7 @@ async def _clone_media_group(
                     cancel_event=cancel_event,
                     transfer=transfer,
                     on_progress=on_progress,
+                    source_chat_id=source_chat_id,
                 )
                 if ok:
                     total_sent += 1
@@ -1911,9 +2804,20 @@ async def _sync_chat_metadata(
         dp_path = None
         try:
             dp_target = get_download_path(f"clone_dp_{session.source_chat_id}", "chat_dp.jpg")
-            dp_path = await user_client.download_media(
-                session.source_photo_file_id, file_name=dp_target
-            )
+            photo_fid = session.source_photo_file_id
+            try:
+                dp_path = await user_client.download_media(photo_fid, file_name=dp_target)
+            except Exception as dp_err:
+                if _is_file_reference_expired(dp_err):
+                    fresh_chat = await user_client.get_chat(session.source_chat_id)
+                    fresh_fid = getattr(getattr(fresh_chat, "photo", None), "big_file_id", None)
+                    if fresh_fid:
+                        session.source_photo_file_id = fresh_fid
+                        dp_path = await user_client.download_media(fresh_fid, file_name=dp_target)
+                    else:
+                        raise
+                else:
+                    raise
             if dp_path and os.path.exists(dp_path):
                 for client in clients:
                     try:
@@ -2041,6 +2945,7 @@ async def _execute_clone_job(
         # Phase 2: Map / Create Forum Topics in Target Forum
         topic_map: dict[int, Optional[int]] = {}
         existing_target_by_name: dict[str, int] = {}
+        reused_source_topic_ids: set[int] = set()
 
         if session.source_is_forum and session.target_is_forum:
             for listing_client in (user_client, upload_bot):
@@ -2048,7 +2953,7 @@ async def _execute_clone_job(
                     existing_topics = await _fetch_forum_topics(listing_client, session.target_chat_id)
                     if existing_topics:
                         for et in existing_topics:
-                            existing_target_by_name[et.title.strip().lower()] = et.topic_id
+                            existing_target_by_name[_normalize_topic_title(et.title)] = et.topic_id
                         break
                 except Exception as e:
                     LOGGER(__name__).debug(
@@ -2070,32 +2975,38 @@ async def _execute_clone_job(
 
                 if t.topic_id == 1:
                     topic_map[1] = 1
+                    reused_source_topic_ids.add(1)
                     topics_created += 1
                     continue
 
-                existing_id = existing_target_by_name.get(t.title.strip().lower())
+                norm_title = _normalize_topic_title(t.title)
+                existing_id = existing_target_by_name.get(norm_title)
                 if existing_id:
                     topic_map[t.topic_id] = existing_id
+                    reused_source_topic_ids.add(t.topic_id)
+                    transfer.detail_note = f"Found existing target topic #{t.title} · will sync missing files"
                 else:
                     created_id = await _create_target_topic(
                         upload_bot, user_client, session.target_chat_id, t
                     )
                     topic_map[t.topic_id] = created_id
                     if created_id is not None:
-                        existing_target_by_name[t.title.strip().lower()] = created_id
+                        existing_target_by_name[norm_title] = created_id
                     await asyncio.sleep(0.6)
                 topics_created += 1
                 await refresh_ui()
         else:
             for t in selected_topics:
                 topic_map[t.topic_id] = None
+                reused_source_topic_ids.add(t.topic_id)
                 topics_created += 1
 
         await refresh_ui(force=True)
 
-        # Phase 3: Clone Messages & Files into Exact Topics
+        # Phase 3: Clone Messages & Files into Exact Topics (with Target Sync Analysis)
         semaphore = get_semaphore()
         history_index_cache: dict[str, dict[int, list[int]]] = {}
+        target_history_index_cache: dict[str, dict[int, list[int]]] = {}
         userbot_can_post = bool(session.target_report and session.target_report.userbot_is_admin)
 
         for topic in selected_topics:
@@ -2150,6 +3061,7 @@ async def _execute_clone_job(
                 msg_ids,
                 cancel_event=session.cancel_event,
             )
+            batch_fetched_at = time()
             clonable = [m for m in full_messages if not is_service_or_empty_message(m)]
             tp.skipped_count += len(full_messages) - len(clonable)
 
@@ -2159,39 +3071,247 @@ async def _execute_clone_job(
                 continue
 
             tp.total_items = len(clonable)
+
+            # Smart Topic Sync (Zero-Reupload Exact Sequence):
+            # Keep the intact ordered prefix untouched, delete only stray duplicates,
+            # upload truly missing files from source, and reorder out-of-order existing
+            # target files via server-side forward without sender name + delete old copy.
+            sync_actions: list[TopicSyncAction] = [
+                TopicSyncAction(action="upload", source_msg=m) for m in clonable
+            ]
+            if topic.topic_id in reused_source_topic_ids:
+                transfer.stage = "analyzing"
+                transfer.topic_title = topic.title
+                transfer.item_index = 0
+                transfer.item_total = tp.total_items
+                transfer.detail_note = (
+                    f"Target topic #{topic.title} already exists · verifying sequence & missing files..."
+                )
+                await refresh_ui(force=True)
+
+                existing_target_msgs = await _collect_existing_target_messages(
+                    user_client,
+                    session.target_chat_id,
+                    target_tid,
+                    session.target_is_forum,
+                    history_index_cache=target_history_index_cache,
+                    cancel_event=session.cancel_event,
+                )
+                if existing_target_msgs:
+                    sync_plan = _plan_ordered_topic_sync(clonable, existing_target_msgs)
+                    can_delete_target = bool(
+                        session.target_report and session.target_report.can_delete_messages
+                    )
+
+                    if not sync_plan.delete_target_ids:
+                        sync_actions = sync_plan.actions
+                        tp.already_present_count += sync_plan.already_present_count
+                        LOGGER(__name__).info(
+                            f"Exact-sequence sync for topic '{topic.title}': "
+                            f"{sync_plan.already_present_count} already in order, "
+                            f"{len(sync_plan.missing_messages)} missing to upload."
+                        )
+                        transfer.detail_note = (
+                            f"Exact sequence verified: {sync_plan.already_present_count} already in order · "
+                            f"{len(sync_plan.missing_messages)} missing to upload"
+                        )
+                        await refresh_ui(force=True)
+                    elif can_delete_target:
+                        stray_ok = True
+                        if sync_plan.stray_delete_target_ids:
+                            transfer.detail_note = (
+                                f"Removing {len(sync_plan.stray_delete_target_ids)} stray duplicate msg(s) from target..."
+                            )
+                            await refresh_ui(force=True)
+                            stray_ok = await _delete_target_messages(
+                                upload_bot,
+                                user_client,
+                                session.target_chat_id,
+                                sync_plan.stray_delete_target_ids,
+                                cancel_event=session.cancel_event,
+                            )
+                        if stray_ok:
+                            sync_actions = sync_plan.actions
+                            tp.already_present_count += sync_plan.already_present_count
+                            LOGGER(__name__).info(
+                                f"Zero-reupload exact-sequence sync for topic '{topic.title}': "
+                                f"{sync_plan.already_present_count} kept in order, "
+                                f"{len(sync_plan.missing_messages)} missing to upload, "
+                                f"{sync_plan.repost_count} to reorder in-target without sender name, "
+                                f"{len(sync_plan.stray_delete_target_ids)} stray duplicate(s) removed."
+                            )
+                            transfer.detail_note = (
+                                f"Sequence plan: {sync_plan.already_present_count} in order · "
+                                f"{len(sync_plan.missing_messages)} to upload · "
+                                f"{sync_plan.repost_count} to forward in-target (no re-upload)"
+                            )
+                            await refresh_ui(force=True)
+                        else:
+                            missing_only, already_present_cnt = _filter_missing_topic_messages(
+                                clonable, existing_target_msgs
+                            )
+                            sync_actions = [
+                                TopicSyncAction(action="upload", source_msg=m) for m in missing_only
+                            ]
+                            tp.already_present_count += already_present_cnt
+                            transfer.detail_note = (
+                                f"Sync analysis (delete failed): {already_present_cnt} already in target · "
+                                f"{len(missing_only)} missing to upload"
+                            )
+                            await refresh_ui(force=True)
+                    else:
+                        missing_only, already_present_cnt = _filter_missing_topic_messages(
+                            clonable, existing_target_msgs
+                        )
+                        sync_actions = [
+                            TopicSyncAction(action="upload", source_msg=m) for m in missing_only
+                        ]
+                        tp.already_present_count += already_present_cnt
+                        LOGGER(__name__).warning(
+                            f"Topic '{topic.title}' has {len(sync_plan.delete_target_ids)} out-of-order/duplicate "
+                            f"target msg(s), but Delete Messages is OFF; skipping {already_present_cnt} existing items."
+                        )
+                        transfer.detail_note = (
+                            f"Dedup sync (enable Delete Messages to reorder without re-upload): "
+                            f"{already_present_cnt} already in target · {len(missing_only)} missing"
+                        )
+                        await refresh_ui(force=True)
+                else:
+                    transfer.detail_note = (
+                        f"Target topic #{topic.title} is empty · uploading all {len(clonable)} item(s) in order"
+                    )
+                    await refresh_ui(force=True)
+
+            if not sync_actions:
+                tp.status = "done" if (tp.already_present_count > 0 or tp.reordered_count > 0) else "empty"
+                await refresh_ui(force=True)
+                continue
+
             processed_groups: set[str] = set()
             idx = 0
 
-            while idx < len(clonable):
+            while idx < len(sync_actions):
                 if session.cancel_event.is_set():
                     cancelled = True
                     raise asyncio.CancelledError()
 
-                msg = clonable[idx]
+                # Proactively refresh upcoming upload message file_references during multi-hour topics
+                if time() - batch_fetched_at >= FILE_REFERENCE_REFRESH_SECONDS:
+                    refresh_end = min(len(sync_actions), idx + 60)
+                    upcoming_ids = [
+                        getattr(a.source_msg, "id", 0)
+                        for a in sync_actions[idx:refresh_end]
+                        if a.action == "upload" and getattr(a.source_msg, "id", 0)
+                    ]
+                    if upcoming_ids:
+                        transfer.detail_note = (
+                            f"Refreshing Telegram file references for next {len(upcoming_ids)} items..."
+                        )
+                        await refresh_ui(force=True)
+                        refreshed_msgs = await _fetch_messages_by_ids(
+                            user_client,
+                            session.source_chat_id,
+                            upcoming_ids,
+                            cancel_event=session.cancel_event,
+                        )
+                        refreshed_by_id = {m.id: m for m in refreshed_msgs if getattr(m, "id", None)}
+                        for pos in range(idx, refresh_end):
+                            mid = getattr(sync_actions[pos].source_msg, "id", None)
+                            if mid in refreshed_by_id:
+                                sync_actions[pos].source_msg = refreshed_by_id[mid]
+                    batch_fetched_at = time()
+
+                current_action = sync_actions[idx]
+                msg = current_action.source_msg
                 mgid = getattr(msg, "media_group_id", None)
 
-                # Skip interleaved album items that were already uploaded with their group
+                # Skip interleaved album items that were already processed with their group
                 if mgid and mgid in processed_groups:
                     idx += 1
                     continue
 
                 if mgid:
                     processed_groups.add(mgid)
-                    album_msgs = [
-                        m for m in clonable[idx:] if getattr(m, "media_group_id", None) == mgid
+                    album_actions = [
+                        a for a in sync_actions[idx:]
+                        if getattr(a.source_msg, "media_group_id", None) == mgid
                     ]
-                    while idx < len(clonable) and getattr(clonable[idx], "media_group_id", None) == mgid:
+                    while idx < len(sync_actions) and getattr(sync_actions[idx].source_msg, "media_group_id", None) == mgid:
                         idx += 1
                 else:
-                    album_msgs = None
+                    album_actions = None
                     idx += 1
 
                 transfer.topic_title = topic.title
-                transfer.item_index = min(tp.uploaded_count + tp.skipped_count + tp.failed_count + 1, tp.total_items)
+                transfer.item_index = min(
+                    tp.uploaded_count
+                    + tp.reordered_count
+                    + tp.already_present_count
+                    + tp.skipped_count
+                    + tp.failed_count
+                    + 1,
+                    tp.total_items,
+                )
                 transfer.item_total = tp.total_items
 
                 async def _transfer():
-                    if album_msgs is not None:
+                    if album_actions is not None:
+                        album_msgs = [a.source_msg for a in album_actions]
+                        all_repost = all(a.action == "repost" and a.target_msg_ids for a in album_actions)
+                        old_album_ids = [tid for a in album_actions for tid in a.target_msg_ids]
+
+                        if all_repost and old_album_ids:
+                            album_main_ids = [a.target_msg_ids[0] for a in album_actions]
+                            extra_cont_ids = [
+                                cid for a in album_actions for cid in a.target_msg_ids[1:]
+                            ]
+                            transfer.stage = "reordering"
+                            transfer.msg_id = album_main_ids[0]
+                            transfer.media_type = "Media Album"
+                            transfer.file_name = f"Album ({len(album_actions)} items)"
+                            transfer.current_bytes = 0
+                            transfer.total_bytes = 0
+                            transfer.speed_bps = 0.0
+                            transfer.eta_seconds = 0
+                            transfer.detail_note = (
+                                "Forwarding existing album without sender name (0 download / 0 upload) & removing old copy..."
+                            )
+                            await refresh_ui(force=True)
+
+                            reposted = await _repost_target_messages_without_sender(
+                                upload_bot,
+                                user_client,
+                                session.target_chat_id,
+                                album_main_ids,
+                                session.target_is_forum,
+                                target_tid,
+                                userbot_can_post=userbot_can_post,
+                                is_album=True,
+                                cancel_event=session.cancel_event,
+                            )
+                            if reposted and extra_cont_ids:
+                                reposted = await _repost_target_messages_without_sender(
+                                    upload_bot,
+                                    user_client,
+                                    session.target_chat_id,
+                                    extra_cont_ids,
+                                    session.target_is_forum,
+                                    target_tid,
+                                    userbot_can_post=userbot_can_post,
+                                    is_album=False,
+                                    cancel_event=session.cancel_event,
+                                )
+                            if reposted:
+                                await _delete_target_messages(
+                                    upload_bot,
+                                    user_client,
+                                    session.target_chat_id,
+                                    old_album_ids,
+                                    cancel_event=session.cancel_event,
+                                )
+                                tp.reordered_count += len(album_actions)
+                                return
+
                         sent_cnt = await _clone_media_group(
                             user_client,
                             upload_bot,
@@ -2204,12 +3324,63 @@ async def _execute_clone_job(
                             cancel_event=session.cancel_event,
                             transfer=transfer,
                             on_progress=schedule_ui_refresh,
+                            source_chat_id=session.source_chat_id,
                         )
+                        if sent_cnt > 0 and old_album_ids:
+                            await _delete_target_messages(
+                                upload_bot,
+                                user_client,
+                                session.target_chat_id,
+                                old_album_ids,
+                                cancel_event=session.cancel_event,
+                            )
                         tp.uploaded_count += sent_cnt
                         missed = len(album_msgs) - sent_cnt
                         if missed > 0:
                             tp.failed_count += missed
                     else:
+                        if current_action.action == "repost" and current_action.target_msg_ids:
+                            transfer.stage = "reordering"
+                            transfer.msg_id = current_action.target_msg_ids[0]
+                            transfer.media_type = _detect_media_label(msg)
+                            fname = ""
+                            for attr in ("video", "document", "audio", "animation"):
+                                media_obj = getattr(msg, attr, None)
+                                if media_obj and getattr(media_obj, "file_name", None):
+                                    fname = str(media_obj.file_name)
+                                    break
+                            transfer.file_name = fname or f"Message #{getattr(msg, 'id', 0)}"
+                            transfer.current_bytes = 0
+                            transfer.total_bytes = 0
+                            transfer.speed_bps = 0.0
+                            transfer.eta_seconds = 0
+                            transfer.detail_note = (
+                                "Forwarding existing target file without sender name (0 download / 0 upload) & removing old copy..."
+                            )
+                            await refresh_ui(force=True)
+
+                            reposted = await _repost_target_messages_without_sender(
+                                upload_bot,
+                                user_client,
+                                session.target_chat_id,
+                                current_action.target_msg_ids,
+                                session.target_is_forum,
+                                target_tid,
+                                userbot_can_post=userbot_can_post,
+                                is_album=False,
+                                cancel_event=session.cancel_event,
+                            )
+                            if reposted:
+                                await _delete_target_messages(
+                                    upload_bot,
+                                    user_client,
+                                    session.target_chat_id,
+                                    current_action.target_msg_ids,
+                                    cancel_event=session.cancel_event,
+                                )
+                                tp.reordered_count += 1
+                                return
+
                         ok = await _clone_single_message(
                             user_client,
                             upload_bot,
@@ -2222,8 +3393,17 @@ async def _execute_clone_job(
                             cancel_event=session.cancel_event,
                             transfer=transfer,
                             on_progress=schedule_ui_refresh,
+                            source_chat_id=session.source_chat_id,
                         )
                         if ok:
+                            if current_action.target_msg_ids:
+                                await _delete_target_messages(
+                                    upload_bot,
+                                    user_client,
+                                    session.target_chat_id,
+                                    current_action.target_msg_ids,
+                                    cancel_event=session.cancel_event,
+                                )
                             tp.uploaded_count += 1
                         else:
                             tp.skipped_count += 1
@@ -2241,13 +3421,18 @@ async def _execute_clone_job(
                     LOGGER(__name__).error(
                         f"Clone failed on topic '{topic.title}' msg {msg.id}: {e}"
                     )
-                    tp.failed_count += len(album_msgs) if album_msgs is not None else 1
+                    tp.failed_count += len(album_actions) if album_actions is not None else 1
 
                 await refresh_ui()
                 if PyroConf.CLONE_DELAY > 0:
                     await asyncio.sleep(PyroConf.CLONE_DELAY)
 
-            if tp.uploaded_count == 0 and tp.failed_count == 0:
+            if (
+                tp.uploaded_count == 0
+                and tp.already_present_count == 0
+                and tp.reordered_count == 0
+                and tp.failed_count == 0
+            ):
                 tp.status = "empty"
             elif tp.failed_count > 0:
                 tp.status = "failed"

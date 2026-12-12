@@ -38,6 +38,7 @@ def _install_pyrogram_stubs():
                 GetHistory=_make_req("messages.GetHistory"),
                 GetForumTopics=_make_req("messages.GetForumTopics"),
                 CreateForumTopic=_make_req("messages.CreateForumTopic"),
+                ForwardMessages=_make_req("messages.ForwardMessages"),
             ),
         ),
         types=SimpleNamespace(
@@ -85,6 +86,14 @@ def _install_pyrogram_stubs():
         setattr(pyrogram_errors, err_name, type(err_name, (Exception,), {}))
     pyrogram_errors.FloodWait = _FloodWait
 
+    def _make_stub_type(name):
+        class _StubType:
+            def __init__(self, **kwargs):
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+        _StubType.__name__ = name
+        return _StubType
+
     pyrogram_types = types.ModuleType("pyrogram.types")
     for cls_name in (
         "CallbackQuery",
@@ -97,7 +106,7 @@ def _install_pyrogram_stubs():
         "Message",
         "Voice",
     ):
-        setattr(pyrogram_types, cls_name, type(cls_name, (), {}))
+        setattr(pyrogram_types, cls_name, _make_stub_type(cls_name))
 
     class _StubLinkPreviewOptions:
         def __init__(self, is_disabled=False):
@@ -140,16 +149,28 @@ os.environ.setdefault("SESSION_STRING", "valid_test_session_string")
 from helpers.clients import mask_phone_number
 from pyrogram.errors import BadRequest, FloodWait
 from helpers.clone import (
+    TargetTopicInventory,
     TopicInfo,
     TopicProgress,
+    TopicSyncAction,
+    TopicSyncPlan,
     TransferStatus,
+    _clone_media_group,
     _clone_single_message,
+    _collect_existing_target_messages,
+    _delete_target_messages,
+    _download_message_media_with_refresh,
+    _filter_missing_topic_messages,
+    _is_file_reference_expired,
     _make_transfer_progress_cb,
+    _repost_target_messages_without_sender,
     _collect_topic_message_ids,
     _create_target_topic,
     _fetch_forum_topics,
     _fetch_messages_by_ids,
+    _normalize_topic_title,
     _partition_media_group_batches,
+    _plan_ordered_topic_sync,
     _resolve_chat_with_peer_warmup,
     _resolve_message_topic_id,
     _split_text_chunks,
@@ -791,6 +812,648 @@ class CloneHelperTests(unittest.TestCase):
         text = format_clone_progress_text("Huge Forum", 25, "Cloned Name", many_topics, transfer=TransferStatus(stage="scanning"))
         self.assertLessEqual(len(text), 4096)
         self.assertIn("more topic(s)", text)
+
+    def test_is_file_reference_expired_detection(self):
+        class FileReferenceExpired(Exception):
+            pass
+
+        self.assertTrue(_is_file_reference_expired(FileReferenceExpired("expired")))
+        self.assertTrue(
+            _is_file_reference_expired(
+                BadRequest(
+                    'Telegram says: [400 FILE_REFERENCE_EXPIRED] - The file id contains an expired file reference (caused by "upload.GetFile")'
+                )
+            )
+        )
+        self.assertTrue(_is_file_reference_expired(BadRequest("[400 FILE_REFERENCE_INVALID]")))
+        self.assertFalse(_is_file_reference_expired(BadRequest("[400 MEDIA_CAPTION_TOO_LONG]")))
+
+    def test_clone_single_message_refreshes_expired_file_reference_and_succeeds(self):
+        import tempfile
+
+        uploaded = []
+        refetched_calls = []
+
+        class _FakeUploadBot:
+            async def send_document(self, **kwargs):
+                uploaded.append(kwargs)
+
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(tmp_fd)
+        os.unlink(tmp_path)
+
+        stale_msg = SimpleNamespace(
+            id=6756,
+            chat=SimpleNamespace(id=-1003703278154),
+            document=SimpleNamespace(file_name="Lecture_6756.pdf", file_size=2048),
+            caption="Immunology notes",
+            caption_entities=None,
+            text=None,
+            entities=None,
+        )
+
+        async def _stale_download(file_name=None, progress=None):
+            raise BadRequest(
+                'Telegram says: [400 FILE_REFERENCE_EXPIRED] - The file id contains an expired file reference (caused by "upload.GetFile")'
+            )
+
+        stale_msg.download = _stale_download
+
+        fresh_msg = SimpleNamespace(
+            id=6756,
+            chat=SimpleNamespace(id=-1003703278154),
+            document=SimpleNamespace(file_name="Lecture_6756.pdf", file_size=2048),
+            caption="Immunology notes",
+            caption_entities=None,
+            text=None,
+            entities=None,
+        )
+
+        async def _fresh_download(file_name=None, progress=None):
+            with open(tmp_path, "wb") as f:
+                f.write(b"y" * 2048)
+            if progress:
+                progress(2048, 2048)
+            return tmp_path
+
+        fresh_msg.download = _fresh_download
+
+        class _FakeUserClient:
+            async def get_messages(self, chat_id, msg_id):
+                refetched_calls.append((chat_id, msg_id))
+                return fresh_msg
+
+        transfer = TransferStatus()
+        try:
+            ok = asyncio.run(
+                _clone_single_message(
+                    _FakeUserClient(),
+                    _FakeUploadBot(),
+                    stale_msg,
+                    -1009999,
+                    True,
+                    55,
+                    False,
+                    transfer=transfer,
+                    source_chat_id=-1003703278154,
+                )
+            )
+            self.assertTrue(ok)
+            self.assertEqual(refetched_calls, [(-1003703278154, 6756)])
+            self.assertEqual(len(uploaded), 1)
+            self.assertEqual(uploaded[0]["message_thread_id"], 55)
+            self.assertEqual(transfer.total_downloaded_bytes, 2048)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+    def test_download_message_media_with_refresh_cleans_partial_file_and_retries(self):
+        import tempfile
+
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+        os.close(tmp_fd)
+        os.unlink(tmp_path)
+        saw_existing_on_retry = {"exists": None}
+
+        stale_msg = SimpleNamespace(
+            id=2676,
+            chat=SimpleNamespace(id=-1003703278154),
+            video=SimpleNamespace(file_name="Lecture.mp4", file_size=4096),
+        )
+
+        async def _partial_fail_download(file_name=None, progress=None):
+            # Simulate partial download before FILE_REFERENCE_EXPIRED mid-transfer
+            with open(file_name, "wb") as f:
+                f.write(b"partial")
+            raise BadRequest("[400 FILE_REFERENCE_EXPIRED]")
+
+        stale_msg.download = _partial_fail_download
+
+        fresh_msg = SimpleNamespace(
+            id=2676,
+            chat=SimpleNamespace(id=-1003703278154),
+            video=SimpleNamespace(file_name="Lecture.mp4", file_size=4096),
+        )
+
+        async def _clean_retry_download(file_name=None, progress=None):
+            saw_existing_on_retry["exists"] = os.path.exists(file_name)
+            with open(file_name, "wb") as f:
+                f.write(b"z" * 4096)
+            return file_name
+
+        fresh_msg.download = _clean_retry_download
+
+        class _FakeUserClient:
+            async def get_messages(self, chat_id, msg_id):
+                return fresh_msg
+
+        try:
+            path, resolved_msg = asyncio.run(
+                _download_message_media_with_refresh(
+                    _FakeUserClient(),
+                    stale_msg,
+                    tmp_path,
+                    None,
+                    source_chat_id=-1003703278154,
+                )
+            )
+            self.assertEqual(path, tmp_path)
+            self.assertIs(resolved_msg, fresh_msg)
+            self.assertFalse(saw_existing_on_retry["exists"])
+            self.assertEqual(os.path.getsize(tmp_path), 4096)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+    def test_clone_media_group_refreshes_expired_file_reference_per_item(self):
+        import tempfile
+
+        sent_groups = []
+        refetched = []
+        created_paths = []
+
+        class _FakeUploadBot:
+            async def send_media_group(self, chat_id, media, **kwargs):
+                sent_groups.append((chat_id, len(media), kwargs))
+
+        def _make_item(mid, should_expire=False):
+            m = SimpleNamespace(
+                id=mid,
+                chat=SimpleNamespace(id=-1003703278154),
+                document=None,
+                video=None,
+                audio=None,
+                voice=None,
+                video_note=None,
+                animation=None,
+                sticker=None,
+                photo=SimpleNamespace(file_size=1024),
+                caption=f"Slide {mid}",
+                caption_entities=None,
+            )
+
+            async def _dl(file_name=None, progress=None):
+                if should_expire:
+                    raise BadRequest("[400 FILE_REFERENCE_EXPIRED]")
+                fd, p = tempfile.mkstemp(suffix=".jpg")
+                os.close(fd)
+                with open(p, "wb") as f:
+                    f.write(b"a" * 1024)
+                created_paths.append(p)
+                return p
+
+            m.download = _dl
+            return m
+
+        item1 = _make_item(901, should_expire=False)
+        item2_stale = _make_item(902, should_expire=True)
+        item2_fresh = _make_item(902, should_expire=False)
+
+        class _FakeUserClient:
+            async def get_messages(self, chat_id, msg_id):
+                refetched.append((chat_id, msg_id))
+                return item2_fresh
+
+        try:
+            count = asyncio.run(
+                _clone_media_group(
+                    _FakeUserClient(),
+                    _FakeUploadBot(),
+                    [item1, item2_stale],
+                    -1009999,
+                    True,
+                    77,
+                    source_chat_id=-1003703278154,
+                )
+            )
+            self.assertEqual(count, 2)
+            self.assertEqual(refetched, [(-1003703278154, 902)])
+            self.assertEqual(len(sent_groups), 1)
+            self.assertEqual(sent_groups[0][1], 2)
+            self.assertEqual(sent_groups[0][2].get("message_thread_id"), 77)
+        finally:
+            for p in created_paths:
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_filter_missing_topic_messages_skips_existing_and_keeps_absent_in_order(self):
+        src_msgs = [
+            SimpleNamespace(id=6465, video=SimpleNamespace(file_name="Type I.mp4", file_size=50_000_000, duration=600), caption="Lecture 1"),
+            SimpleNamespace(id=6466, video=SimpleNamespace(file_name="Type II.mp4", file_size=62_000_000, duration=720), caption="Lecture 2"),
+            SimpleNamespace(id=6467, document=SimpleNamespace(file_name="Notes.pdf", file_size=2_500_000), caption="Handout"),
+            SimpleNamespace(id=6468, video=SimpleNamespace(file_name="Type IV.mp4", file_size=41_000_000, duration=510), caption="Lecture 4"),
+        ]
+        # Target already has Type I.mp4 and Notes.pdf (uploaded earlier with different msg IDs)
+        tgt_msgs = [
+            SimpleNamespace(id=901, video=SimpleNamespace(file_name="Type I.mp4", file_size=50_000_000, duration=600), caption="Lecture 1"),
+            SimpleNamespace(id=902, document=SimpleNamespace(file_name="Notes.pdf", file_size=2_500_000), caption="Handout"),
+        ]
+
+        missing, already_present = _filter_missing_topic_messages(src_msgs, tgt_msgs)
+        self.assertEqual(already_present, 2)
+        self.assertEqual([m.id for m in missing], [6466, 6468])
+
+    def test_target_inventory_multiset_matches_duplicate_counts_one_to_one(self):
+        # Source has 2 identical copies of Worksheet.pdf; target only has 1 copy.
+        # Must skip 1 copy and upload the 2nd missing copy so target matches source 1-to-1.
+        src_msgs = [
+            SimpleNamespace(id=10, document=SimpleNamespace(file_name="Worksheet.pdf", file_size=120_000)),
+            SimpleNamespace(id=11, document=SimpleNamespace(file_name="Worksheet.pdf", file_size=120_000)),
+            SimpleNamespace(id=12, document=SimpleNamespace(file_name="Final.pdf", file_size=340_000)),
+        ]
+        tgt_msgs = [
+            SimpleNamespace(id=501, document=SimpleNamespace(file_name="Worksheet.pdf", file_size=120_000)),
+        ]
+
+        missing, already_present = _filter_missing_topic_messages(src_msgs, tgt_msgs)
+        self.assertEqual(already_present, 1)
+        self.assertEqual([m.id for m in missing], [11, 12])
+
+    def test_filter_missing_handles_autonamed_videos_recompressed_photos_and_split_texts(self):
+        long_text = "paragraph " * 600  # >4096 chars
+        first_chunk = _split_text_chunks(long_text, 4096)[0]
+        long_caption = "C" * 1400  # >1024 chars
+        first_cap = _split_text_chunks(long_caption, 1024)[0]
+
+        src_msgs = [
+            # Auto-named video (source file_name=None -> uploaded earlier as 6756.mp4)
+            SimpleNamespace(id=6756, video=SimpleNamespace(file_name=None, file_size=35_000_000, duration=480)),
+            # Photo re-compressed by Telegram (different byte size, same caption & dimensions)
+            SimpleNamespace(id=6757, photo=SimpleNamespace(file_size=190_000, width=1280, height=720), caption=long_caption),
+            # Long text split into multiple target chunks
+            SimpleNamespace(id=6758, text=long_text),
+            # Genuinely absent file
+            SimpleNamespace(id=6759, video=SimpleNamespace(file_name="Missing_Lecture.mp4", file_size=88_000_000, duration=900)),
+        ]
+        tgt_msgs = [
+            SimpleNamespace(id=201, video=SimpleNamespace(file_name="6756.mp4", file_size=35_000_000, duration=480)),
+            SimpleNamespace(id=202, photo=SimpleNamespace(file_size=142_000, width=1280, height=720), caption=first_cap),
+            SimpleNamespace(id=203, text=first_chunk),
+        ]
+
+        missing, already_present = _filter_missing_topic_messages(src_msgs, tgt_msgs)
+        self.assertEqual(already_present, 3)
+        self.assertEqual([m.id for m in missing], [6759])
+
+    def test_filter_missing_partial_media_album_queues_only_absent_items(self):
+        src_album = [
+            SimpleNamespace(id=101, media_group_id="g1", photo=SimpleNamespace(file_size=50_000, width=1080, height=1080), caption="Slide 1"),
+            SimpleNamespace(id=102, media_group_id="g1", photo=SimpleNamespace(file_size=52_000, width=1080, height=1080), caption="Slide 2"),
+            SimpleNamespace(id=103, media_group_id="g1", photo=SimpleNamespace(file_size=55_000, width=1080, height=1080), caption="Slide 3"),
+            SimpleNamespace(id=104, media_group_id="g1", photo=SimpleNamespace(file_size=58_000, width=1080, height=1080), caption="Slide 4"),
+        ]
+        tgt_msgs = [
+            SimpleNamespace(id=301, photo=SimpleNamespace(file_size=48_000, width=1080, height=1080), caption="Slide 1"),
+            SimpleNamespace(id=302, photo=SimpleNamespace(file_size=49_000, width=1080, height=1080), caption="Slide 3"),
+        ]
+        missing, already_present = _filter_missing_topic_messages(src_album, tgt_msgs)
+        self.assertEqual(already_present, 2)
+        self.assertEqual([m.id for m in missing], [102, 104])
+        self.assertTrue(all(m.media_group_id == "g1" for m in missing))
+
+    def test_collect_existing_target_messages_and_normalize_topic_title(self):
+        self.assertEqual(_normalize_topic_title("  Sketchy   Lectures  "), "sketchy lectures")
+
+        class _FakeUserClient:
+            async def resolve_peer(self, chat_id):
+                return "peer"
+
+            async def invoke(self, req):
+                if req._name == "messages.GetReplies" and req.offset_id == 0:
+                    return SimpleNamespace(
+                        count=2,
+                        messages=[
+                            SimpleNamespace(id=501, text="hello"),
+                            SimpleNamespace(id=502, text="world"),
+                        ],
+                    )
+                return SimpleNamespace(count=2, messages=[])
+
+            async def get_messages(self, chat_id, ids):
+                return [
+                    SimpleNamespace(id=501, video=SimpleNamespace(file_name="A.mp4", file_size=5_000_000, duration=100)),
+                    SimpleNamespace(id=502, service="PINNED_MESSAGE"),
+                ]
+
+        existing = asyncio.run(
+            _collect_existing_target_messages(_FakeUserClient(), -100999, 42, True)
+        )
+        self.assertEqual([m.id for m in existing], [501])
+
+    def test_progress_and_summary_display_already_synced_without_marking_empty(self):
+        progress = [
+            TopicProgress(topic_id=10, title="Sketchy Lectures", status="done", uploaded_count=0, already_present_count=120, total_items=120),
+            TopicProgress(topic_id=20, title="Cerebellum Hinglish", status="running", uploaded_count=15, already_present_count=80, total_items=120),
+        ]
+        pct = calculate_clone_percent(True, 2, 2, progress)
+        # Meta(10) + Topics(10) + Topic10(40) + Topic20(40 * 95/120 = 31.67) = 92%
+        self.assertEqual(pct, 92)
+
+        transfer = TransferStatus(
+            stage="analyzing",
+            topic_title="Cerebellum Hinglish",
+            detail_note="Sync analysis: 80 already in target · 40 missing to upload",
+        )
+        text = format_clone_progress_text("Target Group", pct, "Cloned Name", progress, transfer=transfer)
+        self.assertIn("Analyzing Target Topic for Missing Files", text)
+        self.assertIn("Already synced (`120` present)", text)
+        self.assertIn("`200` already present", text)
+
+        summary = format_completion_summary(
+            "Source Group",
+            "Target Group",
+            ["Name"],
+            [
+                TopicProgress(topic_id=10, title="Sketchy Lectures", status="done", uploaded_count=0, already_present_count=120, total_items=120),
+                TopicProgress(topic_id=20, title="Cerebellum Hinglish", status="done", uploaded_count=40, already_present_count=80, total_items=120),
+            ],
+            elapsed_seconds=180,
+        )
+        self.assertIn("Already Present:", summary)
+        self.assertIn("`200` item(s) (duplicates skipped)", summary)
+        self.assertIn("Already synced (`120` present)", summary)
+        self.assertNotIn("Empty (kept clean)", summary)
+
+    def test_plan_ordered_sync_exact_prefix_tail_resume_zero_deletions(self):
+        src = [
+            SimpleNamespace(id=101, video=SimpleNamespace(file_name=f"Lec_{i}.mp4", file_size=10_000_000 + i, duration=300 + i))
+            for i in range(1, 6)
+        ]
+        tgt = [
+            SimpleNamespace(id=500 + i, video=SimpleNamespace(file_name=f"Lec_{i}.mp4", file_size=10_000_000 + i, duration=300 + i))
+            for i in range(1, 4)
+        ]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertIsInstance(plan, TopicSyncPlan)
+        self.assertTrue(plan.in_exact_order)
+        self.assertEqual(plan.already_present_count, 3)
+        self.assertEqual(plan.delete_target_ids, [])
+        self.assertEqual([m.video.file_name for m in plan.missing_messages], ["Lec_4.mp4", "Lec_5.mp4"])
+
+    def test_plan_ordered_sync_middle_gap_trims_out_of_order_suffix_for_exact_sequence(self):
+        # Source: [A, B, C, D, E]; Target: [A, C, D] (B was missed earlier)
+        # To maintain exact source sequence on Telegram, keep [A], delete [C, D], upload [B, C, D, E]
+        def _vid(mid, name, size):
+            return SimpleNamespace(id=mid, video=SimpleNamespace(file_name=name, file_size=size, duration=400))
+
+        src = [
+            _vid(1, "A.mp4", 11_000_000),
+            _vid(2, "B.mp4", 12_000_000),
+            _vid(3, "C.mp4", 13_000_000),
+            _vid(4, "D.mp4", 14_000_000),
+            _vid(5, "E.mp4", 15_000_000),
+        ]
+        tgt = [
+            _vid(901, "A.mp4", 11_000_000),
+            _vid(902, "C.mp4", 13_000_000),
+            _vid(903, "D.mp4", 14_000_000),
+        ]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertFalse(plan.in_exact_order)
+        self.assertEqual(plan.already_present_count, 1)
+        self.assertEqual(plan.repost_count, 2)
+        self.assertEqual(plan.stray_delete_target_ids, [])
+        self.assertEqual(plan.delete_target_ids, [902, 903])
+        # Only truly absent B & E are downloaded/uploaded; C & D are forwarded in-target without sender name
+        self.assertEqual([m.video.file_name for m in plan.missing_messages], ["B.mp4", "E.mp4"])
+        self.assertEqual(
+            [(a.action, a.source_msg.video.file_name, a.target_msg_ids) for a in plan.actions],
+            [
+                ("upload", "B.mp4", []),
+                ("repost", "C.mp4", [902]),
+                ("repost", "D.mp4", [903]),
+                ("upload", "E.mp4", []),
+            ],
+        )
+
+    def test_plan_ordered_sync_deletes_only_stray_duplicates_and_keeps_ordered_items(self):
+        # Source: [A, B, C, D]; Target: [A1, B1, A2(dup), B2(dup), C1]
+        # Optimal exact-sequence plan: keep [A1, B1, C1], delete ONLY [A2, B2], upload ONLY [D]
+        def _doc(mid, name, size):
+            return SimpleNamespace(id=mid, document=SimpleNamespace(file_name=name, file_size=size))
+
+        src = [_doc(1, "A.pdf", 100), _doc(2, "B.pdf", 200), _doc(3, "C.pdf", 300), _doc(4, "D.pdf", 400)]
+        tgt = [
+            _doc(501, "A.pdf", 100),
+            _doc(502, "B.pdf", 200),
+            _doc(503, "A.pdf", 100),
+            _doc(504, "B.pdf", 200),
+            _doc(505, "C.pdf", 300),
+        ]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertEqual(plan.already_present_count, 3)
+        self.assertEqual(plan.repost_count, 0)
+        self.assertEqual(plan.stray_delete_target_ids, [503, 504])
+        self.assertEqual(plan.delete_target_ids, [503, 504])
+        self.assertEqual([m.document.file_name for m in plan.missing_messages], ["D.pdf"])
+
+    def test_plan_ordered_sync_reorders_swapped_items_to_match_source(self):
+        # Source: [A, B, C]; Target: [B1, C1, A1] -> keep A1, repost [B1, C1] without sender name (0 uploads!)
+        def _doc(mid, name, size):
+            return SimpleNamespace(id=mid, document=SimpleNamespace(file_name=name, file_size=size))
+
+        src = [_doc(1, "A.pdf", 100), _doc(2, "B.pdf", 200), _doc(3, "C.pdf", 300)]
+        tgt = [_doc(601, "B.pdf", 200), _doc(602, "C.pdf", 300), _doc(603, "A.pdf", 100)]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertEqual(plan.already_present_count, 1)
+        self.assertEqual(plan.repost_count, 2)
+        self.assertEqual(plan.missing_messages, [])
+        self.assertEqual(plan.stray_delete_target_ids, [])
+        self.assertEqual(plan.delete_target_ids, [601, 602])
+        self.assertEqual(
+            [(a.action, a.source_msg.document.file_name, a.target_msg_ids) for a in plan.actions],
+            [("repost", "B.pdf", [601]), ("repost", "C.pdf", [602])],
+        )
+
+    def test_plan_ordered_sync_preserves_caption_overflow_and_split_text_chunks(self):
+        long_caption = "Caption word " * 110  # >1024 chars
+        cap_parts = _split_text_chunks(long_caption, 1024)
+        cap_first = cap_parts[0]
+        cap_overflow = "\n".join(cap_parts[1:])
+
+        long_text = "Body sentence " * 400  # >4096 chars
+        text_parts = _split_text_chunks(long_text, 4096)
+
+        src = [
+            SimpleNamespace(id=1, photo=SimpleNamespace(file_size=120_000, width=1280, height=720), caption=long_caption),
+            SimpleNamespace(id=2, text=long_text),
+            SimpleNamespace(id=3, video=SimpleNamespace(file_name="Next.mp4", file_size=25_000_000, duration=300)),
+        ]
+        tgt = [
+            SimpleNamespace(id=701, photo=SimpleNamespace(file_size=95_000, width=1280, height=720), caption=cap_first),
+            SimpleNamespace(id=702, text=cap_overflow),
+            SimpleNamespace(id=703, text=text_parts[0]),
+            SimpleNamespace(id=704, text=text_parts[1]),
+        ]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertTrue(plan.in_exact_order)
+        self.assertEqual(plan.delete_target_ids, [])
+        self.assertEqual(plan.already_present_count, 2)
+        self.assertEqual([m.id for m in plan.missing_messages], [3])
+
+    def test_plan_ordered_sync_repost_preserves_caption_overflow_chunks(self):
+        long_caption = "Detailed lecture notes " * 60  # >1024 chars
+        cap_parts = _split_text_chunks(long_caption, 1024)
+        cap_first = cap_parts[0]
+        cap_overflow = "\n".join(cap_parts[1:])
+
+        src = [
+            SimpleNamespace(id=1, video=SimpleNamespace(file_name="A.mp4", file_size=10_000_000, duration=60)),
+            SimpleNamespace(id=2, video=SimpleNamespace(file_name="Missing.mp4", file_size=20_000_000, duration=120)),
+            SimpleNamespace(id=3, photo=SimpleNamespace(file_size=120_000, width=1280, height=720), caption=long_caption),
+        ]
+        tgt = [
+            SimpleNamespace(id=801, video=SimpleNamespace(file_name="A.mp4", file_size=10_000_000, duration=60)),
+            SimpleNamespace(id=802, photo=SimpleNamespace(file_size=95_000, width=1280, height=720), caption=cap_first),
+            SimpleNamespace(id=803, text=cap_overflow),
+        ]
+        plan = _plan_ordered_topic_sync(src, tgt)
+        self.assertEqual(plan.already_present_count, 1)
+        self.assertEqual(plan.repost_count, 1)
+        self.assertEqual(plan.stray_delete_target_ids, [])
+        self.assertEqual([m.id for m in plan.missing_messages], [2])
+        self.assertEqual(
+            [(a.action, a.source_msg.id, a.target_msg_ids) for a in plan.actions],
+            [("upload", 2, []), ("repost", 3, [802, 803])],
+        )
+
+    def test_delete_target_messages_chunks_by_100_and_falls_back_to_userbot(self):
+        bot_calls = []
+        user_calls = []
+
+        class _FailingBot:
+            name = "bot"
+            async def delete_messages(self, chat_id, ids):
+                bot_calls.append(len(ids))
+                raise BadRequest("MESSAGE_DELETE_FORBIDDEN")
+
+        class _WorkingUser:
+            name = "user"
+            async def delete_messages(self, chat_id, ids):
+                user_calls.append((chat_id, len(ids)))
+
+        ids = list(range(1, 145))  # 144 IDs -> chunks of 100 + 44
+        ok = asyncio.run(_delete_target_messages(_FailingBot(), _WorkingUser(), -100999, ids))
+        self.assertTrue(ok)
+        self.assertEqual(bot_calls, [100, 44])
+        self.assertEqual(user_calls, [(-100999, 100), (-100999, 44)])
+
+    def test_repost_target_messages_without_sender_prefers_hide_sender_name_then_raw_drop_author(self):
+        fwd_calls = []
+
+        class _HideSenderBot:
+            name = "bot1"
+            async def forward_messages(self, **kwargs):
+                fwd_calls.append(kwargs)
+
+        ok1 = asyncio.run(
+            _repost_target_messages_without_sender(
+                _HideSenderBot(), None, -100777, [902], True, 55
+            )
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertTrue(fwd_calls[0]["hide_sender_name"])
+        self.assertEqual(fwd_calls[0]["chat_id"], -100777)
+        self.assertEqual(fwd_calls[0]["from_chat_id"], -100777)
+        self.assertEqual(fwd_calls[0]["message_ids"], 902)
+        self.assertEqual(fwd_calls[0]["message_thread_id"], 55)
+
+        raw_reqs = []
+
+        class _LegacyForwardBot:
+            name = "bot2"
+            async def forward_messages(self, chat_id, from_chat_id, message_ids):
+                # Deliberately does NOT accept hide_sender_name -> triggers TypeError fallback
+                return None
+
+            async def resolve_peer(self, chat_id):
+                return f"peer:{chat_id}"
+
+            async def invoke(self, req):
+                raw_reqs.append(req)
+                return SimpleNamespace()
+
+        ok2 = asyncio.run(
+            _repost_target_messages_without_sender(
+                _LegacyForwardBot(), None, -100777, [902, 903], True, 55
+            )
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(len(raw_reqs), 1)
+        self.assertEqual(raw_reqs[0]._name, "messages.ForwardMessages")
+        self.assertTrue(raw_reqs[0].drop_author)
+        self.assertEqual(raw_reqs[0].id, [902, 903])
+        self.assertEqual(raw_reqs[0].top_msg_id, 55)
+
+    def test_repost_target_messages_without_sender_falls_back_to_copy_message_and_copy_media_group(self):
+        copy_calls = []
+        album_calls = []
+
+        class _FailingBot:
+            name = "bot"
+            async def forward_messages(self, **kwargs):
+                raise BadRequest("CHAT_FORWARDS_RESTRICTED")
+
+        class _CopyUser:
+            name = "user"
+            async def copy_message(self, **kwargs):
+                copy_calls.append(kwargs)
+
+            async def copy_media_group(self, **kwargs):
+                album_calls.append(kwargs)
+
+        ok_single = asyncio.run(
+            _repost_target_messages_without_sender(
+                _FailingBot(), _CopyUser(), -100888, [401, 402], True, 12,
+                userbot_can_post=True, is_album=False
+            )
+        )
+        self.assertTrue(ok_single)
+        self.assertEqual([c["message_id"] for c in copy_calls], [401, 402])
+        self.assertEqual(copy_calls[0]["message_thread_id"], 12)
+
+        ok_album = asyncio.run(
+            _repost_target_messages_without_sender(
+                _FailingBot(), _CopyUser(), -100888, [501, 502, 503], True, 12,
+                userbot_can_post=True, is_album=True
+            )
+        )
+        self.assertTrue(ok_album)
+        self.assertEqual(len(album_calls), 1)
+        self.assertEqual(album_calls[0]["message_id"], 501)
+        self.assertEqual(album_calls[0]["message_thread_id"], 12)
+
+    def test_format_progress_and_summary_displays_reordered_in_target_count(self):
+        tp = TopicProgress(
+            topic_id=10,
+            title="Lectures",
+            status="running",
+            uploaded_count=1,
+            already_present_count=80,
+            reordered_count=14,
+            total_items=100,
+        )
+        transfer = TransferStatus(
+            stage="reordering",
+            topic_title="Lectures",
+            msg_id=902,
+            item_index=95,
+            item_total=100,
+            media_type="Video",
+            file_name="Lecture_15.mp4",
+            detail_note="Forwarding existing target file without sender name (0 download / 0 upload) & removing old copy...",
+        )
+        pct = calculate_clone_percent(True, 1, 1, [tp])
+        self.assertGreaterEqual(pct, 90)
+        prog_text = format_clone_progress_text("Target", pct, "Done", [tp], transfer=transfer)
+        self.assertIn("Reordering Existing File (No Re-upload)", prog_text)
+        self.assertIn("`14` reordered", prog_text)
+
+        tp.status = "done"
+        summary = format_completion_summary("Source", "Target", ["Name"], [tp], 42.0)
+        self.assertIn("Reordered In-Target", summary)
+        self.assertIn("forwarded without sender name", summary)
 
 
 if __name__ == "__main__":
