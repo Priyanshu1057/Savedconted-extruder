@@ -149,12 +149,14 @@ os.environ.setdefault("SESSION_STRING", "valid_test_session_string")
 from helpers.clients import mask_phone_number
 from pyrogram.errors import BadRequest, FloodWait
 from helpers.clone import (
+    FailedFileEntry,
     TargetTopicInventory,
     TopicInfo,
     TopicProgress,
     TopicSyncAction,
     TopicSyncPlan,
     TransferStatus,
+    _build_source_message_link,
     _clone_media_group,
     _clone_single_message,
     _collect_existing_target_messages,
@@ -163,6 +165,7 @@ from helpers.clone import (
     _filter_missing_topic_messages,
     _is_file_reference_expired,
     _make_transfer_progress_cb,
+    _record_failed_file,
     _repost_target_messages_without_sender,
     _collect_topic_message_ids,
     _create_target_topic,
@@ -1454,6 +1457,210 @@ class CloneHelperTests(unittest.TestCase):
         summary = format_completion_summary("Source", "Target", ["Name"], [tp], 42.0)
         self.assertIn("Reordered In-Target", summary)
         self.assertIn("forwarded without sender name", summary)
+
+    def test_build_source_message_link_for_private_public_and_forum_topics(self):
+        # Private supergroup forum topic
+        self.assertEqual(
+            _build_source_message_link(-1003703278154, 6465, topic_id=42, source_is_forum=True),
+            "https://t.me/c/3703278154/42/6465",
+        )
+        # Private supergroup General topic (topic_id=1 omits /1/)
+        self.assertEqual(
+            _build_source_message_link(-1003703278154, 6465, topic_id=1, source_is_forum=True),
+            "https://t.me/c/3703278154/6465",
+        )
+        # Public forum topic
+        self.assertEqual(
+            _build_source_message_link(
+                -1003703278154, 6465, source_username="@cs50_archive", topic_id=42, source_is_forum=True
+            ),
+            "https://t.me/cs50_archive/42/6465",
+        )
+        # Public non-forum channel
+        self.assertEqual(
+            _build_source_message_link(
+                -1003703278154, 6465, source_username="cs50_archive", topic_id=0, source_is_forum=False
+            ),
+            "https://t.me/cs50_archive/6465",
+        )
+
+    def test_record_failed_file_deduplicates_and_formats_live_progress_and_summary(self):
+        transfer = TransferStatus(
+            stage="uploading",
+            topic_title="Lectures (HD)",
+            msg_id=6470,
+            item_index=15,
+            item_total=100,
+            media_type="Video",
+            file_name="Lecture_15.mp4",
+        )
+        # Record 10 failed files (with 1 duplicate msg_id) to verify deduplication & 8-item live cap
+        for i in range(10):
+            msg = SimpleNamespace(
+                id=6400 + i,
+                video=SimpleNamespace(file_name=f"Failed_Video_{i}.mp4"),
+            )
+            _record_failed_file(
+                transfer,
+                "Lectures (HD)",
+                msg,
+                -1003703278154,
+                topic_id=42,
+                source_is_forum=True,
+                reason=f"MEDIA_EMPTY_{i}",
+            )
+        # Duplicate of 6400 should be ignored
+        _record_failed_file(
+            transfer,
+            "Lectures (HD)",
+            SimpleNamespace(id=6400, video=SimpleNamespace(file_name="Failed_Video_0.mp4")),
+            -1003703278154,
+            topic_id=42,
+            source_is_forum=True,
+            reason="DUPLICATE",
+        )
+        self.assertEqual(len(transfer.failed_files), 10)
+
+        tp = TopicProgress(
+            topic_id=42,
+            title="Lectures (HD)",
+            status="running",
+            uploaded_count=5,
+            failed_count=10,
+            total_items=100,
+        )
+        live_text = format_clone_progress_text("Target", 25, "Done", [tp], transfer=transfer)
+        self.assertIn("Failed Files (10)", live_text)
+        self.assertIn("showing latest 8 of 10", live_text)
+        self.assertIn("https://t.me/c/3703278154/42/6409", live_text)
+        self.assertIn("Failed_Video_9.mp4", live_text)
+        self.assertNotIn("https://t.me/c/3703278154/42/6400", live_text)
+        self.assertLess(len(live_text), 4096)
+
+        tp.status = "failed"
+        summary = format_completion_summary(
+            "Source", "Target", ["Name"], [tp], 120.0, failed_files=transfer.failed_files
+        )
+        self.assertIn("Failed Files (10)", summary)
+        self.assertIn("https://t.me/c/3703278154/42/6400", summary)
+        self.assertIn("https://t.me/c/3703278154/42/6409", summary)
+
+    def test_clone_single_message_reports_failure_reason_on_oversized_or_empty_download(self):
+        oversized_msg = SimpleNamespace(
+            id=9100,
+            chat=SimpleNamespace(id=-1003703278154),
+            video=SimpleNamespace(file_name="Huge_4K.mp4", file_size=3_000_000_000, duration=3600),
+            caption=None,
+            caption_entities=None,
+        )
+        reasons = []
+        ok = asyncio.run(
+            _clone_single_message(
+                user_client=SimpleNamespace(),
+                upload_bot=SimpleNamespace(),
+                src_msg=oversized_msg,
+                target_chat_id=-100999,
+                target_is_forum=True,
+                target_topic_id=42,
+                is_premium=False,
+                failure_reason_out=reasons,
+            )
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("size limit", reasons[0].lower())
+
+        async def _empty_dl(file_name=None, progress=None):
+            return None
+
+        empty_dl_msg = SimpleNamespace(
+            id=9101,
+            chat=SimpleNamespace(id=-1003703278154),
+            document=SimpleNamespace(file_name="Broken.pdf", file_size=1024),
+            caption=None,
+            caption_entities=None,
+            download=_empty_dl,
+        )
+        reasons2 = []
+        ok2 = asyncio.run(
+            _clone_single_message(
+                user_client=SimpleNamespace(),
+                upload_bot=SimpleNamespace(),
+                src_msg=empty_dl_msg,
+                target_chat_id=-100999,
+                target_is_forum=True,
+                target_topic_id=42,
+                is_premium=False,
+                failure_reason_out=reasons2,
+            )
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(len(reasons2), 1)
+        self.assertIn("empty", reasons2[0].lower())
+
+    def test_clone_media_group_reports_individual_failed_album_items(self):
+        import tempfile
+
+        async def _good_dl(file_name=None, progress=None):
+            tf = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+            tf.write(b"fake-image-bytes")
+            tf.close()
+            return tf.name
+
+        async def _bad_dl(file_name=None, progress=None):
+            raise BadRequest("MEDIA_INVALID")
+
+        msg_ok = SimpleNamespace(
+            id=8001,
+            chat=SimpleNamespace(id=-1003703278154),
+            photo=SimpleNamespace(file_size=16),
+            document=None,
+            video=None,
+            audio=None,
+            voice=None,
+            video_note=None,
+            animation=None,
+            sticker=None,
+            caption=None,
+            caption_entities=None,
+            download=_good_dl,
+        )
+        msg_bad = SimpleNamespace(
+            id=8002,
+            chat=SimpleNamespace(id=-1003703278154),
+            photo=SimpleNamespace(file_size=16),
+            document=None,
+            video=None,
+            audio=None,
+            voice=None,
+            video_note=None,
+            animation=None,
+            sticker=None,
+            caption=None,
+            caption_entities=None,
+            download=_bad_dl,
+        )
+
+        class _UploadBot:
+            async def send_photo(self, *args, **kwargs):
+                return SimpleNamespace(id=1)
+
+        failed_out = []
+        sent = asyncio.run(
+            _clone_media_group(
+                user_client=SimpleNamespace(),
+                upload_bot=_UploadBot(),
+                group_msgs=[msg_ok, msg_bad],
+                target_chat_id=-100999,
+                target_is_forum=True,
+                target_topic_id=42,
+                failed_items_out=failed_out,
+            )
+        )
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(failed_out), 1)
+        self.assertEqual(failed_out[0][0].id, 8002)
+        self.assertIn("MEDIA_INVALID", failed_out[0][1])
 
 
 if __name__ == "__main__":

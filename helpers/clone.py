@@ -81,6 +81,16 @@ class TopicProgress:
 
 
 @dataclass
+class FailedFileEntry:
+    """Record of a file/message that failed to update in the target, with direct source link."""
+    topic_title: str
+    msg_id: int
+    file_name: str
+    source_link: str
+    reason: str = ""
+
+
+@dataclass
 class TransferStatus:
     """Live telemetry for the detailed downloading/uploading progress screen."""
     stage: str = "initializing"  # initializing | metadata | creating_topics | scanning | analyzing | reordering | downloading | uploading | sending_text | album_downloading | album_uploading | finishing
@@ -100,6 +110,7 @@ class TransferStatus:
     total_downloaded_bytes: int = 0
     total_uploaded_bytes: int = 0
     detail_note: str = ""
+    failed_files: list[FailedFileEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -114,6 +125,7 @@ class CloneSession:
     wizard_msg_id: Optional[int] = None
 
     source_chat_id: Optional[int] = None
+    source_username: str = ""
     source_title: str = ""
     source_description: str = ""
     source_is_forum: bool = False
@@ -374,6 +386,111 @@ def _detect_media_label(msg) -> str:
     return "Text"
 
 
+def _extract_message_display_name(msg) -> str:
+    """Return a clean human-readable filename/label for a source message."""
+    for attr in ("video", "document", "audio", "animation", "voice"):
+        media_obj = getattr(msg, attr, None)
+        fname = getattr(media_obj, "file_name", None) if media_obj else None
+        if fname:
+            return str(fname).replace("`", "'").strip()
+    mid = int(getattr(msg, "id", 0) or 0)
+    label = _detect_media_label(msg)
+    return f"{label} #{mid}" if mid > 0 else label
+
+
+def _sanitize_failed_reason(reason: object, max_len: int = 64) -> str:
+    """Collapse an exception or reason string to a single clean Markdown-safe line."""
+    text = re.sub(r"\s+", " ", str(reason or "")).replace("`", "'").strip()
+    if len(text) > max_len:
+        return text[: max_len - 3].rstrip() + "..."
+    return text
+
+
+def _build_source_message_link(
+    source_chat_id: Optional[int],
+    msg_id: int,
+    source_username: Optional[str] = None,
+    topic_id: Optional[int] = None,
+    source_is_forum: bool = False,
+    msg: Optional[object] = None,
+) -> str:
+    """Build a direct Telegram link to the source message (including forum topic path when applicable)."""
+    if not isinstance(msg_id, int) or msg_id <= 0:
+        return ""
+
+    uname = (source_username or "").strip().lstrip("@")
+    if not uname and msg is not None:
+        chat_obj = getattr(msg, "chat", None)
+        uname = (getattr(chat_obj, "username", None) or "").strip().lstrip("@")
+
+    if uname:
+        if source_is_forum and topic_id and topic_id > 1:
+            return f"https://t.me/{uname}/{topic_id}/{msg_id}"
+        return f"https://t.me/{uname}/{msg_id}"
+
+    cid = source_chat_id
+    if cid is None and msg is not None:
+        chat_obj = getattr(msg, "chat", None)
+        cid = getattr(chat_obj, "id", None)
+
+    if isinstance(cid, int) and cid != 0:
+        cid_str = str(cid)
+        if cid_str.startswith("-100") and len(cid_str) > 4:
+            internal_id = cid_str[4:]
+        elif cid < 0:
+            internal_id = str(abs(cid))
+        else:
+            internal_id = cid_str
+        if source_is_forum and topic_id and topic_id > 1:
+            return f"https://t.me/c/{internal_id}/{topic_id}/{msg_id}"
+        return f"https://t.me/c/{internal_id}/{msg_id}"
+
+    existing_link = getattr(msg, "link", None) if msg is not None else None
+    return str(existing_link).strip() if existing_link else ""
+
+
+def _record_failed_file(
+    transfer: TransferStatus,
+    topic_title: str,
+    msg: object,
+    source_chat_id: Optional[int],
+    source_username: Optional[str] = None,
+    topic_id: Optional[int] = None,
+    source_is_forum: bool = False,
+    reason: object = "",
+) -> FailedFileEntry:
+    """Append a failed file record with its direct Telegram source link (deduplicated by msg_id)."""
+    mid = int(getattr(msg, "id", 0) or 0)
+    entry = FailedFileEntry(
+        topic_title=str(topic_title or "General").replace("`", "'"),
+        msg_id=mid,
+        file_name=_extract_message_display_name(msg),
+        source_link=_build_source_message_link(
+            source_chat_id,
+            mid,
+            source_username=source_username,
+            topic_id=topic_id,
+            source_is_forum=source_is_forum,
+            msg=msg,
+        ),
+        reason=_sanitize_failed_reason(reason),
+    )
+    if mid > 0 and any(f.msg_id == mid and f.topic_title == entry.topic_title for f in transfer.failed_files):
+        return entry
+    transfer.failed_files.append(entry)
+    return entry
+
+
+def _format_failed_file_line(entry: FailedFileEntry) -> str:
+    """Format one failed file bullet showing topic, filename, direct source link, and short reason."""
+    fname = entry.file_name
+    if len(fname) > 40:
+        fname = fname[:37] + "..."
+    link_part = f" — {entry.source_link}" if entry.source_link else f" (Msg `#{entry.msg_id}`)"
+    reason_part = f" (`{entry.reason}`)" if entry.reason else ""
+    return f"• `# {entry.topic_title}` · `{fname}`{link_part}{reason_part}"
+
+
 def _stage_heading(stage: str) -> str:
     mapping = {
         "initializing": "🚀 Starting Clone Engine",
@@ -589,6 +706,18 @@ def format_clone_progress_text(
                 f"• **# {tp.title}** — `{tp.uploaded_count}` uploaded, `{tp.failed_count}` failed **[DONE]**"
             )
 
+    # Live Failed Files Section (with direct source links during active run)
+    if transfer is not None and transfer.failed_files:
+        max_live_failed = 8
+        total_failed_entries = len(transfer.failed_files)
+        shown_failed = transfer.failed_files[-max_live_failed:]
+        lines.append("━━━━━━━━━━━━━━━━━━━")
+        lines.append(f"**❌ Failed Files ({total_failed_entries})**")
+        if total_failed_entries > max_live_failed:
+            lines.append(f"• _...showing latest {max_live_failed} of {total_failed_entries} failed file(s)_")
+        for entry in shown_failed:
+            lines.append(_format_failed_file_line(entry))
+
     text = "\n".join(lines)
     if len(text) > BOT_MAX_TEXT_LEN - 32:
         text = text[: BOT_MAX_TEXT_LEN - 40] + "\n..."
@@ -604,6 +733,7 @@ def format_completion_summary(
     cancelled: bool = False,
     total_downloaded_bytes: int = 0,
     total_uploaded_bytes: int = 0,
+    failed_files: Optional[list[FailedFileEntry]] = None,
 ) -> str:
     total_uploaded = sum(tp.uploaded_count for tp in topic_progress)
     total_present = sum(tp.already_present_count for tp in topic_progress)
@@ -663,6 +793,17 @@ def format_completion_summary(
         else:
             noun = "item" if tp.uploaded_count == 1 else "items"
             lines.append(f"• **# {tp.title}** — `{tp.uploaded_count}` {noun} uploaded")
+
+    if failed_files:
+        max_summary_failed = 15
+        lines.append("")
+        lines.append(f"**❌ Failed Files ({len(failed_files)})**")
+        for entry in failed_files[:max_summary_failed]:
+            lines.append(_format_failed_file_line(entry))
+        if len(failed_files) > max_summary_failed:
+            lines.append(
+                f"• _...and {len(failed_files) - max_summary_failed} more failed file(s) sent below_"
+            )
 
     text = "\n".join(lines)
     if len(text) > BOT_MAX_TEXT_LEN - 32:
@@ -2182,6 +2323,7 @@ async def _clone_single_message(
     transfer: Optional[TransferStatus] = None,
     on_progress: Optional[Callable[[bool], None]] = None,
     source_chat_id: Optional[int] = None,
+    failure_reason_out: Optional[list[str]] = None,
 ) -> bool:
     """Download a single message from source via userbot and upload it to exact target topic."""
     if is_service_or_empty_message(src_msg):
@@ -2336,6 +2478,10 @@ async def _clone_single_message(
             LOGGER(__name__).warning(
                 f"Skipping oversized media msg {src_msg.id} ({file_size} bytes > {max_size} limit)"
             )
+            if failure_reason_out is not None:
+                failure_reason_out.append(
+                    f"Exceeds upload size limit ({get_readable_file_size(file_size)})"
+                )
             return False
 
         filename = get_file_name(src_msg.id, src_msg)
@@ -2376,6 +2522,8 @@ async def _clone_single_message(
             )
 
             if not media_path or not os.path.exists(media_path) or os.path.getsize(media_path) == 0:
+                if failure_reason_out is not None:
+                    failure_reason_out.append("Empty or failed media download")
                 return False
 
             actual_size = os.path.getsize(media_path)
@@ -2551,6 +2699,7 @@ async def _clone_media_group(
     transfer: Optional[TransferStatus] = None,
     on_progress: Optional[Callable[[bool], None]] = None,
     source_chat_id: Optional[int] = None,
+    failed_items_out: Optional[list[tuple[Message, str]]] = None,
 ) -> int:
     """Download and upload a Telegram media album into the exact target topic."""
     t_kw = _thread_kwargs(target_is_forum, target_topic_id)
@@ -2566,22 +2715,33 @@ async def _clone_media_group(
             for m in batch
         ):
             for m in batch:
-                ok = await _clone_single_message(
-                    user_client,
-                    upload_bot,
-                    m,
-                    target_chat_id,
-                    target_is_forum,
-                    target_topic_id,
-                    is_premium,
-                    userbot_can_post=userbot_can_post,
-                    cancel_event=cancel_event,
-                    transfer=transfer,
-                    on_progress=on_progress,
-                    source_chat_id=source_chat_id,
-                )
-                if ok:
-                    total_sent += 1
+                reason_buf: list[str] = []
+                try:
+                    ok = await _clone_single_message(
+                        user_client,
+                        upload_bot,
+                        m,
+                        target_chat_id,
+                        target_is_forum,
+                        target_topic_id,
+                        is_premium,
+                        userbot_can_post=userbot_can_post,
+                        cancel_event=cancel_event,
+                        transfer=transfer,
+                        on_progress=on_progress,
+                        source_chat_id=source_chat_id,
+                        failure_reason_out=reason_buf,
+                    )
+                    if ok:
+                        total_sent += 1
+                    elif failed_items_out is not None and reason_buf:
+                        failed_items_out.append((m, reason_buf[0]))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as item_err:
+                    LOGGER(__name__).error(f"Album single-item fallback failed for msg {m.id}: {item_err}")
+                    if failed_items_out is not None:
+                        failed_items_out.append((m, str(item_err)))
             continue
 
         valid_media = []
@@ -2604,17 +2764,27 @@ async def _clone_media_group(
                 dl_cb = _make_transfer_progress_cb(
                     transfer, "album_downloading", on_progress, cancel_event=cancel_event, stop_client=user_client
                 )
-                path, msg = await _download_message_media_with_refresh(
-                    user_client,
-                    msg,
-                    dl_path,
-                    dl_cb,
-                    source_chat_id=source_chat_id,
-                    cancel_event=cancel_event,
-                    transfer=transfer,
-                    on_progress=on_progress,
-                )
+                try:
+                    path, msg = await _download_message_media_with_refresh(
+                        user_client,
+                        msg,
+                        dl_path,
+                        dl_cb,
+                        source_chat_id=source_chat_id,
+                        cancel_event=cancel_event,
+                        transfer=transfer,
+                        on_progress=on_progress,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as dl_err:
+                    LOGGER(__name__).error(f"Album item download failed for msg {msg.id}: {dl_err}")
+                    if failed_items_out is not None:
+                        failed_items_out.append((msg, str(dl_err)))
+                    continue
                 if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+                    if failed_items_out is not None:
+                        failed_items_out.append((msg, "Empty or failed media download"))
                     continue
                 fsize = os.path.getsize(path)
                 batch_bytes += fsize
@@ -2744,6 +2914,8 @@ async def _clone_media_group(
                         LOGGER(__name__).error(
                             f"Individual album item upload failed for msg {orig_msg.id}: {ind_err}"
                         )
+                        if failed_items_out is not None:
+                            failed_items_out.append((orig_msg, str(ind_err)))
                 for extra_txt in overflow_captions:
                     await _send_text_chunks(
                         upload_bot, target_chat_id, extra_txt, None, t_kw, cancel_event=cancel_event
@@ -3312,6 +3484,7 @@ async def _execute_clone_job(
                                 tp.reordered_count += len(album_actions)
                                 return
 
+                        album_failed: list[tuple[Message, str]] = []
                         sent_cnt = await _clone_media_group(
                             user_client,
                             upload_bot,
@@ -3325,6 +3498,7 @@ async def _execute_clone_job(
                             transfer=transfer,
                             on_progress=schedule_ui_refresh,
                             source_chat_id=session.source_chat_id,
+                            failed_items_out=album_failed,
                         )
                         if sent_cnt > 0 and old_album_ids:
                             await _delete_target_messages(
@@ -3338,6 +3512,30 @@ async def _execute_clone_job(
                         missed = len(album_msgs) - sent_cnt
                         if missed > 0:
                             tp.failed_count += missed
+                            if album_failed:
+                                for f_msg, f_reason in album_failed:
+                                    _record_failed_file(
+                                        transfer,
+                                        topic.title,
+                                        f_msg,
+                                        session.source_chat_id,
+                                        source_username=session.source_username,
+                                        topic_id=topic.topic_id,
+                                        source_is_forum=session.source_is_forum,
+                                        reason=f_reason,
+                                    )
+                            else:
+                                for f_msg in album_msgs[:missed]:
+                                    _record_failed_file(
+                                        transfer,
+                                        topic.title,
+                                        f_msg,
+                                        session.source_chat_id,
+                                        source_username=session.source_username,
+                                        topic_id=topic.topic_id,
+                                        source_is_forum=session.source_is_forum,
+                                        reason="Album item failed to upload",
+                                    )
                     else:
                         if current_action.action == "repost" and current_action.target_msg_ids:
                             transfer.stage = "reordering"
@@ -3381,6 +3579,7 @@ async def _execute_clone_job(
                                 tp.reordered_count += 1
                                 return
 
+                        single_fail_reasons: list[str] = []
                         ok = await _clone_single_message(
                             user_client,
                             upload_bot,
@@ -3394,6 +3593,7 @@ async def _execute_clone_job(
                             transfer=transfer,
                             on_progress=schedule_ui_refresh,
                             source_chat_id=session.source_chat_id,
+                            failure_reason_out=single_fail_reasons,
                         )
                         if ok:
                             if current_action.target_msg_ids:
@@ -3405,6 +3605,18 @@ async def _execute_clone_job(
                                     cancel_event=session.cancel_event,
                                 )
                             tp.uploaded_count += 1
+                        elif single_fail_reasons:
+                            tp.failed_count += 1
+                            _record_failed_file(
+                                transfer,
+                                topic.title,
+                                msg,
+                                session.source_chat_id,
+                                source_username=session.source_username,
+                                topic_id=topic.topic_id,
+                                source_is_forum=session.source_is_forum,
+                                reason=single_fail_reasons[0],
+                            )
                         else:
                             tp.skipped_count += 1
 
@@ -3421,7 +3633,19 @@ async def _execute_clone_job(
                     LOGGER(__name__).error(
                         f"Clone failed on topic '{topic.title}' msg {msg.id}: {e}"
                     )
-                    tp.failed_count += len(album_actions) if album_actions is not None else 1
+                    failed_group = [a.source_msg for a in album_actions] if album_actions is not None else [msg]
+                    tp.failed_count += len(failed_group)
+                    for f_msg in failed_group:
+                        _record_failed_file(
+                            transfer,
+                            topic.title,
+                            f_msg,
+                            session.source_chat_id,
+                            source_username=session.source_username,
+                            topic_id=topic.topic_id,
+                            source_is_forum=session.source_is_forum,
+                            reason=e,
+                        )
 
                 await refresh_ui()
                 if PyroConf.CLONE_DELAY > 0:
@@ -3463,8 +3687,35 @@ async def _execute_clone_job(
         cancelled=cancelled,
         total_downloaded_bytes=transfer.total_downloaded_bytes,
         total_uploaded_bytes=transfer.total_uploaded_bytes,
+        failed_files=transfer.failed_files,
     )
     await _safe_edit(status_msg, summary, reply_markup=None)
+
+    # If more than 15 files failed, send follow-up message(s) so zero failed source links are lost
+    if len(transfer.failed_files) > 15:
+        extra_entries = transfer.failed_files[15:]
+        header_line = f"**❌ Remaining Failed Files ({len(extra_entries)})**"
+        chunk_lines = [header_line]
+        for entry in extra_entries:
+            line = _format_failed_file_line(entry)
+            if len("\n".join(chunk_lines + [line])) > BOT_MAX_TEXT_LEN - 64:
+                try:
+                    await status_msg.reply(
+                        "\n".join(chunk_lines), **link_preview_kwargs(True)
+                    )
+                except Exception as reply_err:
+                    LOGGER(__name__).debug(f"Failed to send overflow failed-file links: {reply_err}")
+                chunk_lines = [header_line, line]
+            else:
+                chunk_lines.append(line)
+        if len(chunk_lines) > 1:
+            try:
+                await status_msg.reply(
+                    "\n".join(chunk_lines), **link_preview_kwargs(True)
+                )
+            except Exception as reply_err:
+                LOGGER(__name__).debug(f"Failed to send overflow failed-file links: {reply_err}")
+
     CLONE_SESSIONS.pop(session.user_id, None)
 
 
@@ -3560,6 +3811,7 @@ async def handle_clone_text_input(
             return True
 
         session.source_chat_id = src_chat.id
+        session.source_username = (getattr(src_chat, "username", None) or "").strip().lstrip("@")
         session.source_title = getattr(src_chat, "title", None) or getattr(src_chat, "first_name", None) or str(src_chat.id)
         session.source_description = getattr(src_chat, "description", None) or ""
         forum_type = getattr(ChatType, "FORUM", None)
