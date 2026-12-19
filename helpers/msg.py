@@ -13,7 +13,7 @@ except ImportError:
 
 
 def link_preview_kwargs(disabled: bool = True) -> dict:
-    """Return Kurigram (LinkPreviewOptions) or legacy Pyrogram (disable_web_page_preview) kwargs."""
+    """Return PyroBlack / Kurigram (LinkPreviewOptions) or legacy Pyrogram (disable_web_page_preview) kwargs."""
     if _LinkPreviewOptions is not None:
         return {"link_preview_options": _LinkPreviewOptions(is_disabled=disabled)}
     return {"disable_web_page_preview": disabled}

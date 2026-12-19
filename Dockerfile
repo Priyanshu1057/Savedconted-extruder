@@ -5,7 +5,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    git build-essential tzdata ffmpeg libssl-dev libffi-dev && \
+    git build-essential tzdata ffmpeg libmediainfo0v5 libssl-dev libffi-dev && \
     ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime && echo "$TZ" > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*
 
@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -U pip wheel==0.45.1
 
 WORKDIR /app
 COPY requirements.txt /app
-RUN pip install -U -r requirements.txt
+RUN pip install --no-cache-dir -U -r requirements.txt
 
 COPY . /app
 

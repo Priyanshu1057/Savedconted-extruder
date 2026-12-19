@@ -1,5 +1,4 @@
-kurigram
-TgCrypto
+pyroblack[fast]>=3.1.0
 Pyleaves
 python-dotenv
 psutil

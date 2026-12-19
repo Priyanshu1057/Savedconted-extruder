@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left
 from collections import deque
+import inspect
 import math
 import os
 import random
@@ -30,6 +31,11 @@ from pyrogram.types import (
     InputMediaVideo,
     Message,
 )
+
+try:
+    from pyrogram.types import InputPollOption as _InputPollOption
+except ImportError:
+    _InputPollOption = None
 
 try:
     from pyrogram.types import PollOption as _PollOption
@@ -1565,10 +1571,14 @@ def _message_sync_keys(msg) -> list[tuple]:
     # 5. Structured messages (Poll, Venue, Location, Contact, Dice)
     poll = getattr(msg, "poll", None)
     if poll:
-        q = _normalize_sync_text(getattr(poll, "question", ""))
+        q_raw = getattr(poll, "question", "")
+        q = _normalize_sync_text(q_raw if isinstance(q_raw, str) else getattr(q_raw, "text", str(q_raw or "")))
         opts = tuple(
-            _normalize_sync_text(getattr(o, "text", ""))
+            _normalize_sync_text(
+                o_raw if isinstance(o_raw, str) else getattr(o_raw, "text", str(o_raw or ""))
+            )
             for o in (getattr(poll, "options", None) or [])
+            for o_raw in (getattr(o, "text", ""),)
         )
         keys.append(("poll", q, opts))
         return keys
@@ -2006,35 +2016,48 @@ async def _repost_target_messages_without_sender(
     )
 
     for client in clients:
-        # Tier 1: High-level forward_messages with hide_sender_name=True
+        # Tier 1: High-level forward_messages without sender name
+        # PyroBlack uses `send_copy=True` (and accepts `**kwargs`, so passing `hide_sender_name`
+        # blindly would silently forward WITH sender name!). Inspect signature first.
         if hasattr(client, "forward_messages"):
+            drop_author_kwarg: Optional[dict] = None
             try:
-                all_chunks_ok = True
-                for i in range(0, len(clean_ids), 100):
-                    chunk = clean_ids[i : i + 100]
-                    ids_arg = chunk if len(chunk) > 1 else chunk[0]
-                    await _call_with_floodwait(
-                        lambda c=client, arg=ids_arg: c.forward_messages(
-                            chat_id=target_chat_id,
-                            from_chat_id=target_chat_id,
-                            message_ids=arg,
-                            hide_sender_name=True,
-                            **thread_kwargs,
-                        ),
-                        cancel_event=cancel_event,
+                fwd_params = inspect.signature(client.forward_messages).parameters
+                if "send_copy" in fwd_params:
+                    drop_author_kwarg = {"send_copy": True}
+                elif "hide_sender_name" in fwd_params:
+                    drop_author_kwarg = {"hide_sender_name": True}
+            except (TypeError, ValueError):
+                drop_author_kwarg = None
+
+            if drop_author_kwarg is not None:
+                try:
+                    all_chunks_ok = True
+                    for i in range(0, len(clean_ids), 100):
+                        chunk = clean_ids[i : i + 100]
+                        ids_arg = chunk if len(chunk) > 1 else chunk[0]
+                        await _call_with_floodwait(
+                            lambda c=client, arg=ids_arg, da=drop_author_kwarg: c.forward_messages(
+                                chat_id=target_chat_id,
+                                from_chat_id=target_chat_id,
+                                message_ids=arg,
+                                **da,
+                                **thread_kwargs,
+                            ),
+                            cancel_event=cancel_event,
+                        )
+                    if all_chunks_ok:
+                        return True
+                except asyncio.CancelledError:
+                    raise
+                except TypeError:
+                    # Fallback to raw ForwardMessages(drop_author=True)
+                    pass
+                except Exception as e:
+                    LOGGER(__name__).debug(
+                        f"forward_messages({drop_author_kwarg}) failed on {target_chat_id} "
+                        f"with {getattr(client, 'name', client)}: {e}"
                     )
-                if all_chunks_ok:
-                    return True
-            except asyncio.CancelledError:
-                raise
-            except TypeError:
-                # Pyrogram variant without hide_sender_name kwarg -> try raw ForwardMessages(drop_author=True)
-                pass
-            except Exception as e:
-                LOGGER(__name__).debug(
-                    f"forward_messages(hide_sender_name=True) failed on {target_chat_id} "
-                    f"with {getattr(client, 'name', client)}: {e}"
-                )
 
         # Tier 2: Raw MTProto messages.ForwardMessages(drop_author=True)
         if (
@@ -2347,34 +2370,46 @@ async def _clone_single_message(
         getattr(src_msg, "text", None), getattr(src_msg, "entities", None)
     )
 
-    # 1. Poll message
+    # 1. Poll message (supports PyroBlack FormattedText / InputPollOption + Kurigram PollOption)
     if getattr(src_msg, "poll", None):
         poll = src_msg.poll
-        options = [opt.text for opt in (poll.options or [])]
-        if len(options) >= 2:
+        q_raw = getattr(poll, "question", "")
+        question_str = q_raw if isinstance(q_raw, str) else getattr(q_raw, "text", str(q_raw or ""))
+        options = [
+            (
+                opt_raw
+                if isinstance(opt_raw, str)
+                else getattr(opt_raw, "text", str(opt_raw or ""))
+            )
+            for opt in (getattr(poll, "options", None) or [])
+            for opt_raw in (getattr(opt, "text", ""),)
+        ]
+        options = [opt for opt in options if opt]
+        if len(options) >= 2 and question_str:
             try:
                 async def _send_poll():
                     try:
                         return await upload_bot.send_poll(
                             chat_id=target_chat_id,
-                            question=poll.question,
+                            question=question_str,
                             options=options,
-                            is_anonymous=poll.is_anonymous,
-                            allows_multiple_answers=poll.allows_multiple_answers,
+                            is_anonymous=getattr(poll, "is_anonymous", True),
+                            allows_multiple_answers=getattr(poll, "allows_multiple_answers", False),
                             **t_kw,
                         )
                     except TypeError:
+                        opt_cls = _InputPollOption or _PollOption
                         poll_opts = (
-                            [_PollOption(text=opt) for opt in options]
-                            if _PollOption is not None
+                            [opt_cls(text=opt) for opt in options]
+                            if opt_cls is not None
                             else options
                         )
                         return await upload_bot.send_poll(
                             chat_id=target_chat_id,
-                            question=poll.question,
+                            question=question_str,
                             options=poll_opts,
-                            is_anonymous=poll.is_anonymous,
-                            allows_multiple_answers=poll.allows_multiple_answers,
+                            is_anonymous=getattr(poll, "is_anonymous", True),
+                            allows_multiple_answers=getattr(poll, "allows_multiple_answers", False),
                             **t_kw,
                         )
 

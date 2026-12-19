@@ -5,6 +5,11 @@ import os
 import shutil
 import psutil
 import asyncio
+try:
+    import uvloop
+    uvloop.install()
+except ImportError:
+    pass
 from time import time
 
 from pyleaves import Leaves
@@ -49,7 +54,7 @@ from helpers.msg import (
 from config import PyroConf
 from logger import LOGGER
 
-# Initialize the primary bot client
+# Initialize the primary bot client (PyroBlack persistent media-session engine)
 bot = Client(
     "media_bot",
     api_id=PyroConf.API_ID,
@@ -57,16 +62,18 @@ bot = Client(
     bot_token=PyroConf.BOT_TOKEN,
     workers=100,
     parse_mode=ParseMode.MARKDOWN,
-    max_concurrent_transmissions=1, # ✅ SAFE DEFAULT
+    max_concurrent_transmissions=PyroConf.MAX_CONCURRENT_TRANSMISSIONS,
     sleep_threshold=30,
 )
 
-# Client for primary user session
+# Client for primary user session (PyroBlack persistent media-session engine)
 user = Client(
     "user_session",
+    api_id=PyroConf.API_ID,
+    api_hash=PyroConf.API_HASH,
     workers=100,
     session_string=PyroConf.SESSION_STRING,
-    max_concurrent_transmissions=1, # ✅ SAFE DEFAULT
+    max_concurrent_transmissions=PyroConf.MAX_CONCURRENT_TRANSMISSIONS,
     sleep_threshold=30,
 )
 
@@ -78,6 +85,7 @@ client_pool = ClientPool(
     api_hash=PyroConf.API_HASH,
     extra_bot_tokens=PyroConf.EXTRA_BOT_TOKENS,
     extra_session_strings=PyroConf.EXTRA_SESSION_STRINGS,
+    max_concurrent_transmissions=PyroConf.MAX_CONCURRENT_TRANSMISSIONS,
 )
 
 RUNNING_TASKS = set()

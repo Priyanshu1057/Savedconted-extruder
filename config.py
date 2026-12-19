@@ -47,7 +47,7 @@ if (
     exit(1)
 
 
-# Pyrogram / Kurigram setup
+# PyroBlack (high-speed Pyrogram fork) setup
 class PyroConf(object):
     API_ID = int(getenv("API_ID"))
     API_HASH = getenv("API_HASH").strip()
@@ -70,9 +70,12 @@ class PyroConf(object):
     SESSION_STRINGS = [SESSION_STRING, *EXTRA_SESSION_STRINGS]
 
     MAX_CONCURRENT_DOWNLOADS = int(getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
+    # PyroBlack persistent media-session pool concurrency (default 8; up to 16)
+    MAX_CONCURRENT_TRANSMISSIONS = max(
+        1, int(getenv("MAX_CONCURRENT_TRANSMISSIONS", "8"))
+    )
     BATCH_SIZE = int(getenv("BATCH_SIZE", "1"))
     FLOOD_WAIT_DELAY = int(getenv("FLOOD_WAIT_DELAY", "10"))
     CLONE_DELAY = float(getenv("CLONE_DELAY", "2.0"))
-
     FORWARD_CHAT_ID = getenv("FORWARD_CHAT_ID", "").strip() or None
     OWNER_IDS = _parse_int_csv(getenv("OWNER_IDS", ""))

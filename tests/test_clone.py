@@ -1346,8 +1346,18 @@ class CloneHelperTests(unittest.TestCase):
 
         class _HideSenderBot:
             name = "bot1"
-            async def forward_messages(self, **kwargs):
-                fwd_calls.append(kwargs)
+            async def forward_messages(
+                self, chat_id, from_chat_id, message_ids, hide_sender_name=None, **kwargs
+            ):
+                fwd_calls.append(
+                    {
+                        "chat_id": chat_id,
+                        "from_chat_id": from_chat_id,
+                        "message_ids": message_ids,
+                        "hide_sender_name": hide_sender_name,
+                        **kwargs,
+                    }
+                )
 
         ok1 = asyncio.run(
             _repost_target_messages_without_sender(
@@ -1661,6 +1671,114 @@ class CloneHelperTests(unittest.TestCase):
         self.assertEqual(len(failed_out), 1)
         self.assertEqual(failed_out[0][0].id, 8002)
         self.assertIn("MEDIA_INVALID", failed_out[0][1])
+
+    def test_repost_target_messages_without_sender_prefers_pyroblack_send_copy(self):
+        fwd_calls = []
+
+        class _PyroBlackBot:
+            name = "pyroblack_bot"
+            async def forward_messages(
+                self,
+                chat_id,
+                from_chat_id,
+                message_ids,
+                message_thread_id=None,
+                send_copy=None,
+                **kwargs,
+            ):
+                fwd_calls.append(
+                    {
+                        "chat_id": chat_id,
+                        "from_chat_id": from_chat_id,
+                        "message_ids": message_ids,
+                        "message_thread_id": message_thread_id,
+                        "send_copy": send_copy,
+                        "extra": kwargs,
+                    }
+                )
+
+        ok = asyncio.run(
+            _repost_target_messages_without_sender(
+                _PyroBlackBot(), None, -100777, [902], True, 55
+            )
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertTrue(fwd_calls[0]["send_copy"])
+        self.assertNotIn("hide_sender_name", fwd_calls[0]["extra"])
+        self.assertEqual(fwd_calls[0]["message_thread_id"], 55)
+
+    def test_pyroblack_formatted_text_polls_sync_and_clone_cleanly(self):
+        src_poll_msg = SimpleNamespace(
+            id=9101,
+            poll=SimpleNamespace(
+                question=SimpleNamespace(text="Best MTProto engine?"),
+                options=[
+                    SimpleNamespace(text=SimpleNamespace(text="PyroBlack")),
+                    SimpleNamespace(text=SimpleNamespace(text="Legacy")),
+                ],
+                is_anonymous=True,
+                allows_multiple_answers=False,
+            ),
+        )
+        tgt_poll_msg = SimpleNamespace(
+            id=4101,
+            poll=SimpleNamespace(
+                question=SimpleNamespace(text="Best MTProto engine?"),
+                options=[
+                    SimpleNamespace(text=SimpleNamespace(text="PyroBlack")),
+                    SimpleNamespace(text=SimpleNamespace(text="Legacy")),
+                ],
+                is_anonymous=True,
+                allows_multiple_answers=False,
+            ),
+        )
+        plan = _plan_ordered_topic_sync([src_poll_msg], [tgt_poll_msg])
+        self.assertEqual(plan.already_present_count, 1)
+        self.assertEqual(plan.missing_messages, [])
+
+        sent_polls = []
+
+        class _PollBot:
+            async def send_poll(self, **kwargs):
+                sent_polls.append(kwargs)
+                return SimpleNamespace(id=5001)
+
+        ok = asyncio.run(
+            _clone_single_message(
+                user_client=SimpleNamespace(),
+                upload_bot=_PollBot(),
+                src_msg=src_poll_msg,
+                target_chat_id=-100999,
+                target_is_forum=True,
+                target_topic_id=42,
+                is_premium=False,
+            )
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(sent_polls), 1)
+        self.assertEqual(sent_polls[0]["question"], "Best MTProto engine?")
+        self.assertEqual(sent_polls[0]["options"], ["PyroBlack", "Legacy"])
+
+    def test_client_pool_uses_configurable_pyroblack_max_concurrent_transmissions(self):
+        from helpers.clients import ClientPool
+
+        pool_default = ClientPool(
+            primary_bot=SimpleNamespace(),
+            primary_user=SimpleNamespace(),
+            api_id=12345,
+            api_hash="hash",
+        )
+        self.assertEqual(pool_default.max_concurrent_transmissions, 8)
+
+        pool_custom = ClientPool(
+            primary_bot=SimpleNamespace(),
+            primary_user=SimpleNamespace(),
+            api_id=12345,
+            api_hash="hash",
+            max_concurrent_transmissions=12,
+        )
+        self.assertEqual(pool_custom.max_concurrent_transmissions, 12)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ class ClientPool:
         api_hash: str,
         extra_bot_tokens: Optional[list[str]] = None,
         extra_session_strings: Optional[list[str]] = None,
+        max_concurrent_transmissions: int = 8,
     ):
         self.primary_bot = primary_bot
         self.primary_user = primary_user
@@ -59,7 +60,7 @@ class ClientPool:
         self.api_hash = api_hash
         self.extra_bot_tokens = extra_bot_tokens or []
         self.extra_session_strings = extra_session_strings or []
-
+        self.max_concurrent_transmissions = max(1, int(max_concurrent_transmissions or 1))
         self.upload_bots: list[UploadBotEntry] = []
         self.userbots: list[UserbotEntry] = []
         self._extra_clients: list[Client] = []
@@ -83,7 +84,7 @@ class ClientPool:
                     no_updates=True,
                     in_memory=True,
                     parse_mode=ParseMode.MARKDOWN,
-                    max_concurrent_transmissions=1,
+                    max_concurrent_transmissions=self.max_concurrent_transmissions,
                     sleep_threshold=30,
                 )
                 try:
@@ -108,7 +109,7 @@ class ClientPool:
                     session_string=session_str,
                     no_updates=True,
                     in_memory=True,
-                    max_concurrent_transmissions=1,
+                    max_concurrent_transmissions=self.max_concurrent_transmissions,
                     sleep_threshold=30,
                 )
                 try:
