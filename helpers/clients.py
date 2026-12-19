@@ -2,12 +2,141 @@
 
 import asyncio
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+import sqlite3
+from typing import Iterable, Optional
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
 
 from logger import LOGGER
+
+# Kurigram/older Pyrogram forks persist peer types like "forum" / "monoforum" / "chat"
+# in SQLite .session files, whereas PyroBlack 3.1.0 only accepts
+# ("user", "bot", "group", "channel", "supergroup") in get_input_peer().
+LEGACY_PEER_TYPE_MAP: dict[str, str] = {
+    "forum": "supergroup",
+    "monoforum": "channel",
+    "direct": "channel",
+    "chat": "group",
+}
+
+
+def normalize_legacy_peer_type(peer_type):
+    """Map legacy Kurigram/Pyrogram peer type labels to PyroBlack-compatible values."""
+    if isinstance(peer_type, str):
+        key = peer_type.strip().lower()
+        return LEGACY_PEER_TYPE_MAP.get(key, key)
+    return peer_type
+
+
+def is_invalid_peer_type_error(exc: BaseException) -> bool:
+    """Return True if an exception reports an unsupported stored peer type (e.g. 'forum')."""
+    return "invalid peer type" in str(exc).lower()
+
+
+def _wrap_get_input_peer(orig_fn):
+    if getattr(orig_fn, "_pyroblack_peer_compat_wrapped", False):
+        return orig_fn
+
+    def _compat_get_input_peer(peer_id: int, access_hash: int, peer_type: str):
+        return orig_fn(peer_id, access_hash, normalize_legacy_peer_type(peer_type))
+
+    _compat_get_input_peer._pyroblack_peer_compat_wrapped = True  # type: ignore[attr-defined]
+    _compat_get_input_peer._original_get_input_peer = orig_fn  # type: ignore[attr-defined]
+    return _compat_get_input_peer
+
+
+def install_pyroblack_peer_compat() -> int:
+    """Idempotently wrap PyroBlack storage get_input_peer helpers to accept legacy peer types."""
+    patched = 0
+    for mod_name in (
+        "pyrogram.storage.sqlite_storage",
+        "pyrogram.storage.caching",
+        "pyrogram.storage.remote_storage",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["get_input_peer"])
+        except Exception:
+            continue
+        orig = getattr(mod, "get_input_peer", None)
+        if callable(orig) and not getattr(orig, "_pyroblack_peer_compat_wrapped", False):
+            setattr(mod, "get_input_peer", _wrap_get_input_peer(orig))
+            patched += 1
+    return patched
+
+
+def migrate_sqlite_connection_peer_types(conn: sqlite3.Connection) -> int:
+    """Normalize legacy peer types inside an open SQLite session connection."""
+    cur = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='peers'"
+    )
+    if cur.fetchone() is None:
+        return 0
+    updated = 0
+    for legacy_type, canonical_type in LEGACY_PEER_TYPE_MAP.items():
+        res = conn.execute(
+            "UPDATE peers SET type = ? WHERE LOWER(TRIM(type)) = ?",
+            (canonical_type, legacy_type),
+        )
+        if res.rowcount and res.rowcount > 0:
+            updated += res.rowcount
+    if updated > 0:
+        conn.commit()
+    return updated
+
+
+def migrate_legacy_session_peer_types(
+    search_dirs: Optional[Iterable[str | Path]] = None,
+    session_paths: Optional[Iterable[str | Path]] = None,
+) -> int:
+    """Migrate legacy Kurigram peer types (e.g. 'forum') in SQLite .session files on disk."""
+    targets: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            resolved = p.resolve()
+        except Exception:
+            resolved = p
+        if resolved not in seen and p.is_file():
+            seen.add(resolved)
+            targets.append(p)
+
+    if session_paths:
+        for raw_path in session_paths:
+            _add(Path(raw_path))
+    if search_dirs is None and not session_paths:
+        search_dirs = [Path(".")]
+    if search_dirs:
+        for raw_dir in search_dirs:
+            d = Path(raw_dir)
+            if d.is_dir():
+                for candidate in sorted(d.glob("*.session")):
+                    _add(candidate)
+
+    total_updated = 0
+    for path in targets:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(path), timeout=5.0)
+            migrated = migrate_sqlite_connection_peer_types(conn)
+            if migrated > 0:
+                total_updated += migrated
+                LOGGER(__name__).info(
+                    f"Migrated {migrated} legacy peer row(s) in session file: {path.name}"
+                )
+        except Exception as e:
+            LOGGER(__name__).debug(
+                f"Skipped legacy peer migration for {path.name}: {e}"
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return total_updated
 
 
 def mask_phone_number(phone: Optional[str]) -> str:
@@ -71,6 +200,7 @@ class ClientPool:
         if self._initialized:
             return
 
+        install_pyroblack_peer_compat()
         running_loop = asyncio.get_running_loop()
 
         # 1. Start extra upload bots (no_updates=True so only primary bot polls updates)

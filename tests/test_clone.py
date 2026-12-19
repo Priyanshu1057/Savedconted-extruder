@@ -1780,6 +1780,171 @@ class CloneHelperTests(unittest.TestCase):
         )
         self.assertEqual(pool_custom.max_concurrent_transmissions, 12)
 
+    def test_normalize_legacy_peer_type_and_install_pyroblack_peer_compat(self):
+        from helpers.clients import install_pyroblack_peer_compat, normalize_legacy_peer_type
+
+        self.assertEqual(normalize_legacy_peer_type("forum"), "supergroup")
+        self.assertEqual(normalize_legacy_peer_type(" FORUM "), "supergroup")
+        self.assertEqual(normalize_legacy_peer_type("monoforum"), "channel")
+        self.assertEqual(normalize_legacy_peer_type("direct"), "channel")
+        self.assertEqual(normalize_legacy_peer_type("chat"), "group")
+        self.assertEqual(normalize_legacy_peer_type("supergroup"), "supergroup")
+        self.assertEqual(normalize_legacy_peer_type("user"), "user")
+
+        def _strict_get_input_peer(peer_id, access_hash, peer_type):
+            if peer_type in ("user", "bot", "group", "channel", "supergroup"):
+                return (peer_id, access_hash, peer_type)
+            raise ValueError(f"Invalid peer type: {peer_type}")
+
+        storage_pkg = types.ModuleType("pyrogram.storage")
+        sqlite_mod = types.ModuleType("pyrogram.storage.sqlite_storage")
+        caching_mod = types.ModuleType("pyrogram.storage.caching")
+        remote_mod = types.ModuleType("pyrogram.storage.remote_storage")
+        sqlite_mod.get_input_peer = _strict_get_input_peer
+        caching_mod.get_input_peer = _strict_get_input_peer
+        remote_mod.get_input_peer = _strict_get_input_peer
+
+        saved = {
+            k: sys.modules.get(k)
+            for k in (
+                "pyrogram.storage",
+                "pyrogram.storage.sqlite_storage",
+                "pyrogram.storage.caching",
+                "pyrogram.storage.remote_storage",
+            )
+        }
+        try:
+            sys.modules["pyrogram.storage"] = storage_pkg
+            sys.modules["pyrogram.storage.sqlite_storage"] = sqlite_mod
+            sys.modules["pyrogram.storage.caching"] = caching_mod
+            sys.modules["pyrogram.storage.remote_storage"] = remote_mod
+
+            patched_first = install_pyroblack_peer_compat()
+            self.assertEqual(patched_first, 3)
+            # Idempotent second call
+            self.assertEqual(install_pyroblack_peer_compat(), 0)
+
+            self.assertEqual(
+                sqlite_mod.get_input_peer(-100123, 999, "forum"),
+                (-100123, 999, "supergroup"),
+            )
+            self.assertEqual(
+                caching_mod.get_input_peer(-100456, 888, "monoforum"),
+                (-100456, 888, "channel"),
+            )
+            self.assertEqual(
+                remote_mod.get_input_peer(-12345, 0, "chat"),
+                (-12345, 0, "group"),
+            )
+            with self.assertRaises(ValueError):
+                sqlite_mod.get_input_peer(1, 2, "totally_unknown")
+        finally:
+            for k, old_mod in saved.items():
+                if old_mod is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old_mod
+
+    def test_migrate_legacy_session_peer_types_updates_sqlite_session_file(self):
+        import sqlite3
+        import tempfile
+        from helpers.clients import migrate_legacy_session_peer_types
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_path = os.path.join(tmpdir, "media_bot.session")
+            conn = sqlite3.connect(sess_path)
+            conn.execute(
+                "CREATE TABLE peers (id INTEGER PRIMARY KEY, access_hash INTEGER, type TEXT NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO peers (id, access_hash, type) VALUES (?, ?, ?)",
+                [
+                    (-100111, 1, "forum"),
+                    (-100222, 2, "monoforum"),
+                    (-333, 0, "chat"),
+                    (-100444, 4, "supergroup"),
+                    (555, 5, "user"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            migrated = migrate_legacy_session_peer_types(search_dirs=[tmpdir])
+            self.assertEqual(migrated, 3)
+
+            conn2 = sqlite3.connect(sess_path)
+            rows = dict(conn2.execute("SELECT id, type FROM peers").fetchall())
+            conn2.close()
+            self.assertEqual(
+                rows,
+                {
+                    -100111: "supergroup",
+                    -100222: "channel",
+                    -333: "group",
+                    -100444: "supergroup",
+                    555: "user",
+                },
+            )
+            # Re-running is a clean no-op
+            self.assertEqual(migrate_legacy_session_peer_types(search_dirs=[tmpdir]), 0)
+
+    def test_check_clone_target_permissions_recovers_from_invalid_forum_peer_type(self):
+        import sqlite3
+        from helpers.forward import check_clone_target_permissions
+        from pyrogram.enums import ChatMemberStatus, ChatType
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            "CREATE TABLE peers (id INTEGER PRIMARY KEY, access_hash INTEGER, type TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO peers (id, access_hash, type) VALUES (?, ?, ?)",
+            (-1004293572181, 42, "forum"),
+        )
+        conn.commit()
+
+        attempts = {"get_chat": 0}
+
+        class _LegacyForumBot:
+            storage = SimpleNamespace(conn=conn)
+
+            async def get_chat(self, ref):
+                attempts["get_chat"] += 1
+                row = conn.execute("SELECT type FROM peers WHERE id = ?", (-1004293572181,)).fetchone()
+                if row and row[0] == "forum":
+                    raise ValueError("Invalid peer type: forum")
+                return SimpleNamespace(
+                    id=-1004293572181,
+                    title="Target Forum",
+                    type=ChatType.SUPERGROUP,
+                    is_forum=True,
+                )
+
+            async def get_chat_member(self, chat_id, user_id):
+                return SimpleNamespace(
+                    status=ChatMemberStatus.ADMINISTRATOR,
+                    privileges=SimpleNamespace(
+                        can_change_info=True,
+                        can_manage_topics=True,
+                        can_post_messages=True,
+                        can_delete_messages=True,
+                    ),
+                )
+
+        report = asyncio.run(
+            check_clone_target_permissions(
+                upload_bot=_LegacyForumBot(),
+                user_client=None,
+                target_ref=-1004293572181,
+                require_topics=True,
+            )
+        )
+        conn.close()
+        self.assertTrue(report.ok, f"Expected ok=True, got error={report.error}")
+        self.assertTrue(report.is_forum)
+        self.assertEqual(report.chat_title, "Target Forum")
+        self.assertEqual(attempts["get_chat"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

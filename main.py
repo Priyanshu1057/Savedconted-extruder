@@ -25,7 +25,11 @@ from helpers.utils import (
 )
 
 from helpers.forward import check_forward_permission, resolve_forward_chat_id
-from helpers.clients import ClientPool
+from helpers.clients import (
+    ClientPool,
+    install_pyroblack_peer_compat,
+    migrate_legacy_session_peer_types,
+)
 from helpers.clone import (
     handle_clone_text_input,
     has_pending_clone_input,
@@ -53,6 +57,9 @@ from helpers.msg import (
 
 from config import PyroConf
 from logger import LOGGER
+
+# Ensure legacy Kurigram .session peer types (e.g. "forum") work seamlessly on PyroBlack
+install_pyroblack_peer_compat()
 
 # Initialize the primary bot client (PyroBlack persistent media-session engine)
 bot = Client(
@@ -805,6 +812,13 @@ async def run_bot():
             cli.loop = running_loop
         except Exception:
             pass
+
+    install_pyroblack_peer_compat()
+    migrated_peers = migrate_legacy_session_peer_types()
+    if migrated_peers > 0:
+        LOGGER(__name__).info(
+            f"Normalized {migrated_peers} legacy session peer row(s) for PyroBlack."
+        )
 
     await initialize()
     await user.start()

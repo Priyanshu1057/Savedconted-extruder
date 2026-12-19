@@ -15,6 +15,13 @@ from pyrogram.errors import (
     ChatForbidden,
 )
 
+from helpers.clients import (
+    install_pyroblack_peer_compat,
+    is_invalid_peer_type_error,
+    migrate_legacy_session_peer_types,
+    migrate_sqlite_connection_peer_types,
+)
+
 
 @dataclass
 class TargetPermissionReport:
@@ -32,6 +39,42 @@ class TargetPermissionReport:
     error: Optional[str] = None
 
 
+def _repair_client_peer_storage(client: Client) -> None:
+    """Install PyroBlack legacy peer-type shim and migrate SQLite peer rows for client."""
+    install_pyroblack_peer_compat()
+    storage = getattr(client, "storage", None)
+    conn = getattr(storage, "conn", None)
+    if conn is not None:
+        try:
+            migrate_sqlite_connection_peer_types(conn)
+            return
+        except Exception:
+            pass
+    migrate_legacy_session_peer_types()
+
+
+async def _get_chat_compat(client: Client, chat_ref):
+    """Call client.get_chat(), auto-repairing legacy Kurigram 'forum' peer rows on retry."""
+    try:
+        return await client.get_chat(chat_ref)
+    except Exception as exc:
+        if is_invalid_peer_type_error(exc):
+            _repair_client_peer_storage(client)
+            return await client.get_chat(chat_ref)
+        raise
+
+
+async def _get_chat_member_compat(client: Client, chat_id, user_id):
+    """Call client.get_chat_member(), auto-repairing legacy 'forum' peer rows on retry."""
+    try:
+        return await client.get_chat_member(chat_id, user_id)
+    except Exception as exc:
+        if is_invalid_peer_type_error(exc):
+            _repair_client_peer_storage(client)
+            return await client.get_chat_member(chat_id, user_id)
+        raise
+
+
 async def resolve_forward_chat_id(raw: str):
     if raw.lstrip("-").isdigit():
         return int(raw)
@@ -40,14 +83,14 @@ async def resolve_forward_chat_id(raw: str):
 
 async def check_forward_permission(bot: Client, chat_id) -> tuple[bool, str]:
     try:
-        chat = await bot.get_chat(chat_id)
+        chat = await _get_chat_compat(bot, chat_id)
     except (PeerIdInvalid, ChannelPrivate, ChatForbidden, ValueError):
         return False, "Bot is not a member of the configured forward chat or the chat ID is invalid."
     except Exception as e:
         return False, f"Could not resolve forward chat: {e}"
 
     try:
-        member = await bot.get_chat_member(chat_id, "me")
+        member = await _get_chat_member_compat(bot, chat_id, "me")
     except UserNotParticipant:
         return False, "Bot is not a member of the configured forward chat."
     except (ChatAdminRequired, ChatWriteForbidden):
@@ -110,7 +153,7 @@ async def check_clone_target_permissions(
 ) -> TargetPermissionReport:
     """Verify target group/forum permissions for Upload Bot & Userbot."""
     try:
-        chat = await upload_bot.get_chat(target_ref)
+        chat = await _get_chat_compat(upload_bot, target_ref)
     except (PeerIdInvalid, ChannelPrivate, ChatForbidden, ValueError) as e:
         return TargetPermissionReport(
             ok=False,
@@ -150,7 +193,7 @@ async def check_clone_target_permissions(
     chat_title = getattr(chat, "title", None) or str(chat.id)
 
     try:
-        bot_member = await upload_bot.get_chat_member(chat.id, "me")
+        bot_member = await _get_chat_member_compat(upload_bot, chat.id, "me")
     except Exception as e:
         return TargetPermissionReport(
             ok=False,
@@ -172,14 +215,14 @@ async def check_clone_target_permissions(
     u_admin = u_info = u_topics = u_del = False
     if user_client is not None:
         try:
-            u_member = await user_client.get_chat_member(chat.id, "me")
+            u_member = await _get_chat_member_compat(user_client, chat.id, "me")
             u_admin, u_info, u_topics, _, u_del = _extract_privileges(u_member, chat.type)
         except Exception:
             if hasattr(user_client, "get_dialogs"):
                 try:
                     async for _ in user_client.get_dialogs(limit=250):
                         pass
-                    u_member = await user_client.get_chat_member(chat.id, "me")
+                    u_member = await _get_chat_member_compat(user_client, chat.id, "me")
                     u_admin, u_info, u_topics, _, u_del = _extract_privileges(u_member, chat.type)
                 except Exception:
                     u_admin = False

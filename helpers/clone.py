@@ -900,10 +900,28 @@ async def _safe_edit(message: Message, text: str, reply_markup: Optional[InlineK
 
 
 async def _resolve_chat_with_peer_warmup(client: Client, chat_ref):
-    """Resolve chat_ref, warming the in-memory session peer cache via get_dialogs on miss."""
+    """Resolve chat_ref, fixing legacy peer types and warming session peer cache on miss."""
     try:
         return await client.get_chat(chat_ref)
     except Exception as first_err:
+        if "invalid peer type" in str(first_err).lower():
+            try:
+                from helpers.clients import (
+                    install_pyroblack_peer_compat,
+                    migrate_legacy_session_peer_types,
+                    migrate_sqlite_connection_peer_types,
+                )
+
+                install_pyroblack_peer_compat()
+                storage = getattr(client, "storage", None)
+                conn = getattr(storage, "conn", None)
+                if conn is not None:
+                    migrate_sqlite_connection_peer_types(conn)
+                else:
+                    migrate_legacy_session_peer_types()
+                return await client.get_chat(chat_ref)
+            except Exception:
+                pass
         # Fresh SESSION_STRING sessions start with an empty peer table until dialogs are scanned
         if hasattr(client, "get_dialogs"):
             try:
